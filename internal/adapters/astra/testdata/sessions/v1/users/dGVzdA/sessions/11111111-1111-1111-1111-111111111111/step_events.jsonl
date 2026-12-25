@@ -1,0 +1,2 @@
+{"schema_version":1,"session_id":"11111111-1111-1111-1111-111111111111","payload":{"event_id":"ev-1","event_type":"StepStarted","created_at":1798185601,"payload":{"trace_context":{"round_index":0,"visible_turn":1}}}}
+{"schema_version":1,"session_id":"11111111-1111-1111-1111-111111111111","payload":{"event_id":"ev-2","event_type":"CompactionFired","created_at":1798185606,"payload":{"kind":"pressure_trim","pressure":0.87,"results_compacted":4,"tokens_saved":17500,"trace_context":{"round_index":0,"visible_turn":1}}}}

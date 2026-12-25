@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0.0",
+  "dataModelVersion": 1,
+  "id": "sess_58b74a6c-d1e0-4c94-838c-ea0c7f6867d5",
+  "title": "Review PR #34343 executor changes",
+  "status": "idle",
+  "modelId": "claude-opus-5.5",
+  "createdAt": "2026-12-24T03:20:30.000Z",
+  "lastModifiedAt": "2026-12-24T03:21:00.000Z",
+  "workspacePaths": ["/Users/dev/work"],
+  "rootPaths": ["/Users/dev/work"],
+  "skillCatalogueContextWindow": {
+    "modelId": "claude-opus-5.5",
+    "tokens": 1000000
+  }
+}

@@ -1,0 +1,2 @@
+{"type":"session_start","ts":"2026-12-25T09:00:00.000000Z","session_id":"22222222-2222-2222-2222-222222222222"}
+{"type":"turn","ts":"2026-12-25T09:00:03.000000Z","session_id":"22222222-2222-2222-2222-222222222222","turn":1,"model":"claude-sonnet-4","user_input":"Explain analyze test","assistant_output":"Done","duration_ms":3000,"tokens_in":1200,"cache_read_tokens":10000,"cache_creation_tokens":300,"tokens_out":150}

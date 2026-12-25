@@ -1,0 +1,8 @@
+session_id: 11111111-1111-1111-1111-111111111111
+cwd: /tmp/demo-repo
+git_branch: feat/auth-fix
+model: kimi-k3.1-pro
+parent_session_id: 00000000-0000-0000-0000-000000000001
+created_at: 2026-12-25T08:00:00Z
+updated_at: 2026-12-25T08:00:13Z
+status: completed
