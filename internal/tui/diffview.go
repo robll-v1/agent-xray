@@ -5,8 +5,6 @@ import (
 	"math"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
-
 	"agent-xray/internal/ir"
 )
 
@@ -33,17 +31,17 @@ func (m *Model) renderDiffView(width, height int) string {
 			lines = []string{
 				m.theme.Primary.Render("会话横向对比"),
 				"",
-				m.theme.Muted.Render("1. 在左侧列表选中基线会话，按 ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" 固定为 A"),
-				m.theme.Muted.Render("2. 用 ") + m.theme.Primary.Render("j/k") + m.theme.Muted.Render(" 或点击选择目标会话 B"),
-				m.theme.Muted.Render("3. 按 ") + m.theme.Primary.Render("4") + m.theme.Muted.Render(" 或 ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" 查看 A vs B 差异"),
+				m.theme.Muted.Render("1. 按 ") + m.theme.Primary.Render("Esc") + m.theme.Muted.Render(" 返回会话列表，选中基线会话按 ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" 固定为 [A]"),
+				m.theme.Muted.Render("2. 在会话列表高亮目标会话 B，再按 ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" 立即进入全屏对比"),
+				m.theme.Muted.Render("3. 也可在当前会话直接按 ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" 将其固定为 [A]"),
 			}
 		} else {
 			lines = []string{
 				m.theme.Primary.Render("Side-by-Side Session Diff"),
 				"",
-				m.theme.Muted.Render("1. Highlight a baseline session in Explorer and press ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" to pin A"),
-				m.theme.Muted.Render("2. Select target session B with ") + m.theme.Primary.Render("j/k") + m.theme.Muted.Render(" or click"),
-				m.theme.Muted.Render("3. Press ") + m.theme.Primary.Render("4") + m.theme.Muted.Render(" or ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" to compare A vs B"),
+				m.theme.Muted.Render("1. Press ") + m.theme.Primary.Render("Esc") + m.theme.Muted.Render(" to return to Sessions and press ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" to pin baseline [A]"),
+				m.theme.Muted.Render("2. Highlight target session B and press ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" to jump straight into full-screen Diff"),
+				m.theme.Muted.Render("3. Or press ") + m.theme.Primary.Render("c") + m.theme.Muted.Render(" here to pin the current session as [A]"),
 			}
 		}
 		return m.theme.renderFramelessPane(title, meta, lines, width, height, padH, m.focus == FocusMain)
@@ -131,12 +129,12 @@ func (m *Model) buildDiffContentLines(r *ir.SessionDiffReport, width int, alignM
 		lines = append(lines, padRight(line, width))
 	}
 
-	// 2. Dual-Row ECG Sparkline Comparison.
+	// 2. Dual-Row High-Res Braille Sparkline Comparison.
 	lines = append(lines, "")
 	lines = append(lines, "")
 	ecgSubtitle := m.tr(
-		alignModeLabel(alignMode, true)+" · ▒ 估算 · · 缺失",
-		alignMode+" · ▒ est · · nil",
+		alignModeLabel(alignMode, true)+" · ⣿ 高清曲线 · 灰=估算 · ⠄=缺失",
+		alignMode+" · ⣿ Braille curve · slate=est · ⠄=nil",
 	)
 	lines = append(lines, padRight(m.theme.FooterKey.Render(m.tr("心电图对比", "Context ECG"))+"  "+m.theme.FooterDesc.Render(ecgSubtitle), width))
 	points := r.ECGNormalized
@@ -148,8 +146,8 @@ func (m *Model) buildDiffContentLines(r *ir.SessionDiffReport, width int, alignM
 	if len(points) == 0 {
 		lines = append(lines, "  "+m.theme.Muted.Render(m.tr("无可对比的心电图采样点。", "No ECG points available to compare.")))
 	} else {
-		sparkW := clampInt(width-18, 12, 72)
-		rowA, rowB, peakVal := renderDualECGSparklines(points, sparkW, m.theme)
+		sparkW := clampInt(width-22, 16, 96)
+		rowA, rowB, peakVal := renderDualBrailleSparklines(points, sparkW, m.theme)
 		peakLabel := FormatTokens(&peakVal)
 		lines = append(lines, padRight(fmt.Sprintf("  %s  %s  %s", m.theme.LaneFresh.Render("A"), rowA, m.theme.Muted.Render(peakLabel)), width))
 		lines = append(lines, padRight(fmt.Sprintf("  %s  %s  %s", m.theme.LaneOutput.Render("B"), rowB, m.theme.Dim.Render(fmt.Sprintf("%d %s", len(points), m.tr("点", "pts")))), width))
@@ -212,7 +210,7 @@ func (m *Model) buildDiffContentLines(r *ir.SessionDiffReport, width int, alignM
 		lines = append(lines, padRight(m.theme.FooterKey.Render(m.tr("文件重叠", "File Touch Overlap")), width))
 		matchW := 6
 		statW := 9
-		pathW := clampInt(width-matchW-statW*4-5, 14, 48)
+		pathW := clampInt(width-matchW-statW*4-5, 14, 76)
 		fh := padRight(m.tr("重叠", "MATCH"), matchW) + " " +
 			padRight(m.tr("路径", "PATH"), pathW) + " " +
 			padLeft(m.tr("A(读/改)", "A R/E"), statW) + " " +
@@ -318,52 +316,6 @@ func (m *Model) formatDiffDelta(row ir.DiffMetricRow) string {
 		return m.theme.SevCritical.Render(raw)
 	}
 	return m.theme.Healthy.Render(raw)
-}
-
-func renderDualECGSparklines(points []ir.DiffECGPoint, width int, t Theme) (string, string, int64) {
-	blocks := []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
-
-	var maxOcc int64
-	for _, p := range points {
-		if p.OccupancyA != nil && *p.OccupancyA > maxOcc {
-			maxOcc = *p.OccupancyA
-		}
-		if p.OccupancyB != nil && *p.OccupancyB > maxOcc {
-			maxOcc = *p.OccupancyB
-		}
-	}
-	if maxOcc <= 0 {
-		maxOcc = 1
-	}
-
-	cols := minInt(width, len(points))
-	if cols < 1 {
-		cols = 1
-	}
-
-	var sbA, sbB strings.Builder
-	for c := 0; c < cols; c++ {
-		idx := c
-		if len(points) > cols {
-			idx = c * (len(points) - 1) / maxInt(1, cols-1)
-		}
-		p := points[idx]
-		sbA.WriteString(sparkGlyph(p.OccupancyA, p.BasisA, maxOcc, blocks, t.LaneFresh, t.LaneEstimated, t.LaneUnknown))
-		sbB.WriteString(sparkGlyph(p.OccupancyB, p.BasisB, maxOcc, blocks, t.LaneOutput, t.LaneEstimated, t.LaneUnknown))
-	}
-	return sbA.String(), sbB.String(), maxOcc
-}
-
-func sparkGlyph(val *int64, basis ir.ContextOccupancyBasis, maxVal int64, blocks []rune, measuredStyle, estStyle, nilStyle lipgloss.Style) string {
-	if val == nil || basis == ir.OccupancyUnavailable {
-		return nilStyle.Render("·")
-	}
-	if basis == ir.OccupancyRuntimeEstimated {
-		return estStyle.Render("▒")
-	}
-	frac := float64(*val) / float64(maxVal)
-	idx := clampInt(int(math.Round(frac*float64(len(blocks)-1))), 0, len(blocks)-1)
-	return measuredStyle.Render(string(blocks[idx]))
 }
 
 func renderSignedDeltaBar(delta, maxAbs, halfW int, t Theme) string {

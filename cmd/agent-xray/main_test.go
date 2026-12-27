@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"agent-xray/internal/adapters"
+	"agent-xray/internal/hotspot"
 	"agent-xray/internal/ir"
 	"agent-xray/internal/redact"
 	"agent-xray/internal/tui"
@@ -541,4 +545,413 @@ func mustJSONString(t *testing.T, s string) string {
 		t.Fatalf("marshal %q: %v", s, err)
 	}
 	return string(b)
+}
+
+func createRichHotspotFixture(t *testing.T) (homeDir, claudeRoot, logFile, secret string) {
+	t.Helper()
+	homeDir = t.TempDir()
+	claudeRoot = filepath.Join(homeDir, ".claude", "projects")
+	projDir := filepath.Join(claudeRoot, "-home-repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir projDir: %v", err)
+	}
+
+	secret = "sk-proj-TOPSECRET1234567890abcdef1234"
+	repoDir := filepath.Join(homeDir, "repo")
+	workerFile := filepath.Join(repoDir, "pkg", "worker.go")
+	sid := "eeee5555-5555-4555-8555-555555555555"
+
+	bigRead := strings.Repeat("package pkg // "+workerFile+"\n", 180)
+	bigBash := strings.Repeat("FAIL TestWorker "+secret+"\n", 120)
+
+	lines := []string{
+		`{"type":"user","uuid":"u1","sessionId":"` + sid + `","cwd":` + mustJSONString(t, repoDir) + `,"timestamp":"2026-12-25T10:00:00Z","message":{"role":"user","content":"Fix timeout in ` + workerFile + ` using token ` + secret + `"}}`,
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"` + sid + `","cwd":` + mustJSONString(t, repoDir) + `,"timestamp":"2026-12-25T10:00:03Z","message":{"id":"msg_1","model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"tool_use","id":"tool_1","name":"Read","input":{"file_path":` + mustJSONString(t, workerFile) + `}}],"usage":{"input_tokens":3000,"cache_read_input_tokens":18000,"cache_creation_input_tokens":400,"output_tokens":250}}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"` + sid + `","cwd":` + mustJSONString(t, repoDir) + `,"timestamp":"2026-12-25T10:00:04Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_1","content":` + mustJSONString(t, bigRead) + `}]}}`,
+		`{"type":"assistant","uuid":"a2","parentUuid":"u2","sessionId":"` + sid + `","cwd":` + mustJSONString(t, repoDir) + `,"timestamp":"2026-12-25T10:00:07Z","message":{"id":"msg_2","model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"tool_use","id":"tool_2","name":"Edit","input":{"file_path":` + mustJSONString(t, workerFile) + `,"old_string":"a","new_string":"b"}}],"usage":{"input_tokens":1200,"cache_read_input_tokens":22000,"cache_creation_input_tokens":200,"output_tokens":180}}}`,
+		`{"type":"user","uuid":"u3","parentUuid":"a2","sessionId":"` + sid + `","cwd":` + mustJSONString(t, repoDir) + `,"timestamp":"2026-12-25T10:00:08Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_2","content":"edited ok"}]}}`,
+		`{"type":"assistant","uuid":"a3","parentUuid":"u3","sessionId":"` + sid + `","cwd":` + mustJSONString(t, repoDir) + `,"timestamp":"2026-12-25T10:00:11Z","message":{"id":"msg_3","model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"tool_use","id":"tool_3","name":"Bash","input":{"command":"go test ./pkg/... && echo ` + secret + `"}}],"usage":{"input_tokens":1000,"cache_read_input_tokens":23000,"cache_creation_input_tokens":100,"output_tokens":150}}}`,
+		`{"type":"user","uuid":"u4","parentUuid":"a3","sessionId":"` + sid + `","cwd":` + mustJSONString(t, repoDir) + `,"timestamp":"2026-12-25T10:00:14Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_3","is_error":true,"content":` + mustJSONString(t, bigBash) + `}]}}`,
+	}
+
+	logFile = filepath.Join(projDir, sid+".jsonl")
+	if err := os.WriteFile(logFile, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write rich fixture: %v", err)
+	}
+	return homeDir, claudeRoot, logFile, secret
+}
+
+func TestCLITopSubcommand(t *testing.T) {
+	homeDir, claudeRoot, logFile, secret := createRichHotspotFixture(t)
+	t.Setenv("HOME", homeDir)
+
+	// 1. Default top (ZH, --metric time, flags after positional arg).
+	var out, errBuf bytes.Buffer
+	code := run([]string{"top", logFile, "--metric", "time"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("top --metric time exited %d: stderr=%s", code, errBuf.String())
+	}
+	zhTable := out.String()
+	for _, want := range []string{"耗时热点", "flat", "flat%", "sum%", "cum", "cum%", "times", "frame", "llm:claude-sonnet-4-5"} {
+		if !strings.Contains(zhTable, want) {
+			t.Fatalf("expected top ZH table to contain %q, got:\n%s", want, zhTable)
+		}
+	}
+	if strings.Contains(zhTable, secret) {
+		t.Fatalf("secret leaked in top time table:\n%s", zhTable)
+	}
+
+	// 2. Flags BEFORE positional arg + --limit + --lang en.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"top", "--metric", "time", "--limit", "1", "--lang", "en", logFile}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("top --limit 1 --lang en exited %d: stderr=%s", code, errBuf.String())
+	}
+	enLimit := out.String()
+	if !strings.Contains(enLimit, "Time Profile") || !strings.Contains(enLimit, "showing top 1 of") {
+		t.Fatalf("expected EN time table limited to 1 row, got:\n%s", enLimit)
+	}
+
+	// 3. --metric bytes (both by path and via --dir + session ID prefix).
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"top", "eeee5555", "--metric", "bytes", "--lang", "en", "--dir", "claude_code=" + claudeRoot}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("top --metric bytes exited %d: stderr=%s", code, errBuf.String())
+	}
+	bytesTable := out.String()
+	for _, want := range []string{"Output Bytes Profile", "rd:pkg/worker.go", "sh:go test"} {
+		if !strings.Contains(bytesTable, want) {
+			t.Fatalf("expected top bytes table to contain %q, got:\n%s", want, bytesTable)
+		}
+	}
+	if strings.Contains(bytesTable, secret) {
+		t.Fatalf("secret leaked in top bytes table:\n%s", bytesTable)
+	}
+
+	// 4. --folded for both time and bytes metrics.
+	for _, metric := range []string{"time", "bytes"} {
+		out.Reset()
+		errBuf.Reset()
+		code = run([]string{"top", logFile, "--metric", metric, "--folded"}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("top --folded --metric %s exited %d: stderr=%s", metric, code, errBuf.String())
+		}
+		folded := strings.TrimSpace(out.String())
+		if folded == "" {
+			t.Fatalf("expected non-empty folded stacks for metric=%s", metric)
+		}
+		if strings.Contains(folded, secret) || strings.Contains(folded, "NaN") || strings.Contains(folded, "Inf") {
+			t.Fatalf("folded output for metric=%s leaked secret or NaN/Inf:\n%s", metric, folded)
+		}
+		for _, line := range strings.Split(folded, "\n") {
+			idx := strings.LastIndexByte(line, ' ')
+			if idx <= 0 {
+				t.Fatalf("malformed folded stack line (metric=%s): %q", metric, line)
+			}
+			val, err := strconv.ParseInt(line[idx+1:], 10, 64)
+			if err != nil || val <= 0 {
+				t.Fatalf("expected positive integer sample count in folded line %q: err=%v val=%d", line, err, val)
+			}
+			if !strings.HasPrefix(line[:idx], "root;") {
+				t.Fatalf("expected folded stack to start with root;, got %q", line)
+			}
+		}
+	}
+
+	// 5. --json for both time and bytes + --mask-home leak check.
+	for _, metric := range []string{"time", "bytes"} {
+		out.Reset()
+		errBuf.Reset()
+		code = run([]string{"top", logFile, "--metric", metric, "--json", "--mask-home"}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("top --json --mask-home --metric %s exited %d: stderr=%s", metric, code, errBuf.String())
+		}
+		rawJSON := out.String()
+		if strings.Contains(rawJSON, secret) || strings.Contains(rawJSON, homeDir) {
+			t.Fatalf("top --json --mask-home leaked secret or homeDir:\n%s", rawJSON)
+		}
+		var prof hotspot.Profile
+		if err := json.Unmarshal(out.Bytes(), &prof); err != nil {
+			t.Fatalf("invalid top --json output (metric=%s): %v\n%s", metric, err, rawJSON)
+		}
+		if string(prof.Metric) != metric || !prof.Measured || prof.Total <= 0 || len(prof.Rows) == 0 || len(prof.TopFiles) == 0 {
+			t.Fatalf("unexpected hotspot.Profile (metric=%s): %+v", metric, prof)
+		}
+		if !strings.HasPrefix(prof.TopFiles[0].Path, "~/") {
+			t.Fatalf("expected masked TopFiles path starting with ~/, got %q", prof.TopFiles[0].Path)
+		}
+	}
+
+	// 6. Error handling returns exit code 2 on bad flags/args.
+	for _, badArgs := range [][]string{
+		{"top"},
+		{"top", logFile, "--metric", "cpu"},
+		{"top", logFile, "--limit", "-1"},
+		{"top", logFile, "--folded", "--json"},
+		{"top", logFile, "--lang", "jp"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if got := run(badArgs, &out, &errBuf); got != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d (stderr=%s)", badArgs, got, errBuf.String())
+		}
+	}
+}
+
+func TestCLIHandoffSubcommand(t *testing.T) {
+	homeDir, claudeRoot, logFile, secret := createRichHotspotFixture(t)
+	t.Setenv("HOME", homeDir)
+
+	// 1. Default redacted ZH handoff brief.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"handoff", logFile}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("handoff (default zh) exited %d: stderr=%s", code, errBuf.String())
+	}
+	mdZH := out.String()
+	if strings.Contains(mdZH, secret) {
+		t.Fatalf("secret leaked in default redacted handoff brief:\n%s", mdZH)
+	}
+	for _, want := range []string{
+		"## 会话交接摘要",
+		"### 任务目标",
+		"### 关键文件",
+		"### 性能与体积热点",
+		"### 发现的问题与阻塞",
+		"### 最近 3 步操作",
+		"pkg/worker.go",
+	} {
+		if !strings.Contains(mdZH, want) {
+			t.Fatalf("expected ZH handoff brief to contain %q, got:\n%s", want, mdZH)
+		}
+	}
+
+	// 2. --mask-home masks raw homeDir everywhere.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"handoff", logFile, "--mask-home"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("handoff --mask-home exited %d: stderr=%s", code, errBuf.String())
+	}
+	mdMasked := out.String()
+	if strings.Contains(mdMasked, homeDir) || strings.Contains(mdMasked, secret) {
+		t.Fatalf("homeDir or secret leaked in handoff --mask-home:\n%s", mdMasked)
+	}
+	if !strings.Contains(mdMasked, "`~/repo`") {
+		t.Fatalf("expected masked ~/repo working dir in handoff --mask-home:\n%s", mdMasked)
+	}
+
+	// 3. --lang en (flags BEFORE positional arg) + --dir ID prefix resolution.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"handoff", "--lang", "en", "--mask-home", "--dir", "claude_code=" + claudeRoot, "eeee5555"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("handoff --lang en exited %d: stderr=%s", code, errBuf.String())
+	}
+	mdEN := out.String()
+	if strings.Contains(mdEN, homeDir) || strings.Contains(mdEN, secret) {
+		t.Fatalf("homeDir or secret leaked in handoff --lang en:\n%s", mdEN)
+	}
+	for _, want := range []string{
+		"## Session Handoff Brief",
+		"### Task Goal",
+		"### Key Files Touched",
+		"### Top Hotspots",
+		"### Detected Issues & Blockers",
+		"### Last 3 Actions",
+	} {
+		if !strings.Contains(mdEN, want) {
+			t.Fatalf("expected EN handoff brief to contain %q, got:\n%s", want, mdEN)
+		}
+	}
+
+	// 4. --no-redact preserves raw secret when explicitly requested.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"handoff", logFile, "--no-redact"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("handoff --no-redact exited %d: stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), secret) {
+		t.Fatalf("expected raw secret in handoff --no-redact output:\n%s", out.String())
+	}
+
+	// 5. --copy pipes exact generated Markdown to clipboardWriter without polluting stdout.
+	origWriter := clipboardWriter
+	t.Cleanup(func() { clipboardWriter = origWriter })
+
+	var captured string
+	clipboardWriter = func(text string) error {
+		captured = text
+		return nil
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"handoff", logFile, "--copy", "--lang", "en", "--mask-home"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("handoff --copy exited %d: stderr=%s", code, errBuf.String())
+	}
+	if captured == "" || captured != out.String() {
+		t.Fatalf("clipboard payload mismatch: len(captured)=%d len(stdout)=%d", len(captured), out.Len())
+	}
+	if !strings.Contains(errBuf.String(), "Copied handoff brief to clipboard") {
+		t.Fatalf("expected clipboard confirmation on stderr, got: %q", errBuf.String())
+	}
+
+	// 6. --copy propagates clipboard failure cleanly with exit code 1.
+	clipboardWriter = func(string) error {
+		return errors.New("mock clipboard unavailable")
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"handoff", logFile, "--copy"}, &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "mock clipboard unavailable") {
+		t.Fatalf("expected exit 1 with clipboard error, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 7. Invalid flags/args return exit code 2.
+	for _, badArgs := range [][]string{
+		{"handoff"},
+		{"handoff", logFile, "--lang", "de"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if got := run(badArgs, &out, &errBuf); got != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d (stderr=%s)", badArgs, got, errBuf.String())
+		}
+	}
+}
+
+func TestTUIBackendCopyHandoffAndClipboard(t *testing.T) {
+	homeDir, _, logFile, secret := createRichHotspotFixture(t)
+	opts := adapters.DefaultParseOptions()
+	store, backend := newStoreAndBackend(homeDir, opts, nil)
+
+	// Verify interface satisfaction at runtime as well as compile time.
+	var asBackend tui.Backend = backend
+	exp, ok := asBackend.(tui.HandoffExporter)
+	if !ok {
+		t.Fatalf("*tuiBackend must implement tui.HandoffExporter")
+	}
+
+	sum, err := store.ResolveSession(logFile)
+	if err != nil {
+		t.Fatalf("ResolveSession: %v", err)
+	}
+	sess, err := backend.LoadSession(context.Background(), sum, opts)
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+
+	origWriter := clipboardWriter
+	t.Cleanup(func() { clipboardWriter = origWriter })
+
+	var captured string
+	clipboardWriter = func(text string) error {
+		captured = text
+		return nil
+	}
+
+	// 1. CopyHandoff in ZH (redacted).
+	linesZH, err := exp.CopyHandoff(sess, opts, "zh")
+	if err != nil {
+		t.Fatalf("CopyHandoff(zh) failed: %v", err)
+	}
+	if linesZH != countLines(captured) || linesZH < 10 {
+		t.Fatalf("unexpected line count=%d for captured (%d lines):\n%s", linesZH, countLines(captured), captured)
+	}
+	if !strings.Contains(captured, "## 会话交接摘要") || strings.Contains(captured, secret) {
+		t.Fatalf("unexpected ZH CopyHandoff content:\n%s", captured)
+	}
+
+	// 2. CopyHandoff in EN with MaskHomeDir=true.
+	maskOpts := adapters.DefaultParseOptions()
+	maskOpts.Redact = true
+	maskOpts.MaskHomeDir = true
+	linesEN, err := exp.CopyHandoff(sess, maskOpts, "en")
+	if err != nil {
+		t.Fatalf("CopyHandoff(en) failed: %v", err)
+	}
+	if linesEN != countLines(captured) || linesEN < 10 {
+		t.Fatalf("unexpected EN line count=%d", linesEN)
+	}
+	if !strings.Contains(captured, "## Session Handoff Brief") || strings.Contains(captured, secret) || strings.Contains(captured, homeDir) {
+		t.Fatalf("unexpected EN CopyHandoff content:\n%s", captured)
+	}
+
+	// 3. Empty lang falls back to backend.lang.
+	backend.lang = "en"
+	if _, err := exp.CopyHandoff(sess, opts, ""); err != nil {
+		t.Fatalf("CopyHandoff(fallback lang) failed: %v", err)
+	}
+	if !strings.Contains(captured, "## Session Handoff Brief") {
+		t.Fatalf("expected CopyHandoff empty lang to fall back to backend.lang=en:\n%s", captured)
+	}
+
+	// 4. Nil session & clipboard error handling.
+	if _, err := exp.CopyHandoff(nil, opts, "zh"); err == nil {
+		t.Fatalf("expected error for nil session")
+	}
+	clipboardWriter = func(string) error {
+		return errors.New("clipboard denied")
+	}
+	if lines, err := exp.CopyHandoff(sess, opts, "zh"); err == nil || lines != 0 {
+		t.Fatalf("expected clipboard error propagation, got lines=%d err=%v", lines, err)
+	}
+
+	// 5. Real writeClipboard helper with isolated PATH (never touches OS clipboard).
+	emptyBin := t.TempDir()
+	t.Setenv("PATH", emptyBin)
+	if err := writeClipboard("hello"); err == nil || !strings.Contains(err.Error(), "clipboard unavailable") {
+		t.Fatalf("expected descriptive unavailable error with empty PATH, got: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		fakeBin := t.TempDir()
+		outFile := filepath.Join(fakeBin, "captured.txt")
+		scriptName := "xclip"
+		if runtime.GOOS == "darwin" {
+			scriptName = "pbcopy"
+		}
+		scriptPath := filepath.Join(fakeBin, scriptName)
+		script := "#!/bin/sh\n/bin/cat > " + strconv.Quote(outFile) + "\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", scriptName, err)
+		}
+		t.Setenv("PATH", fakeBin)
+		const payload = "## Session Handoff Brief\nline 2\n"
+		if err := writeClipboard(payload); err != nil {
+			t.Fatalf("writeClipboard with fake %s failed: %v", scriptName, err)
+		}
+		gotBytes, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatalf("read fake clipboard file: %v", err)
+		}
+		if string(gotBytes) != payload {
+			t.Fatalf("fake %s payload mismatch: got %q, want %q", scriptName, string(gotBytes), payload)
+		}
+	}
+}
+
+func TestHelpUsageIncludesTopAndHandoff(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--help"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("--help exited %d: stderr=%s", code, errBuf.String())
+	}
+	help := out.String()
+	for _, want := range []string{
+		"agent-xray top <id|path>",
+		"agent-xray handoff <id|path>",
+		"--metric",
+		"--folded",
+		"--copy",
+	} {
+		if !strings.Contains(help, want) {
+			t.Fatalf("expected --help output to contain %q, got:\n%s", want, help)
+		}
+	}
 }

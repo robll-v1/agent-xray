@@ -313,12 +313,9 @@ func (a *Adapter) discoverFromSQLite(
 			format = ir.FormatJSONLZst
 		}
 
-		titleText := strings.TrimSpace(title.String)
+		titleText := makeTitle(title.String, opts, nil)
 		if titleText == "" {
-			titleText = strings.TrimSpace(firstMsg.String)
-		}
-		if titleText != "" {
-			titleText = makeTitle(titleText, opts, nil)
+			titleText = makeTitle(firstMsg.String, opts, nil)
 		}
 
 		var models []string
@@ -411,11 +408,12 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 	defer cleanup()
 
 	nativeID := extractThreadIDFromFilename(path)
-	var cwd, startedISO, updatedISO, title, parentNative string
+	var cwd, startedISO, updatedISO, lastHeaderTS, title, parentNative string
 	var models []string
+	reachedEOF := false
 
 	reader := bufio.NewReaderSize(stream, 32*1024)
-	const maxLines = 48
+	const maxLines = 96
 	var scanBytes int64
 	const maxScanBytes = 512 * 1024
 
@@ -431,7 +429,7 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 						if startedISO == "" {
 							startedISO = env.Timestamp
 						}
-						updatedISO = env.Timestamp
+						lastHeaderTS = env.Timestamp
 					}
 					switch env.Type {
 					case "session_meta":
@@ -478,29 +476,58 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 						if json.Unmarshal(env.Payload, &tur) == nil && tur.Model != "" {
 							models = appendUniqueString(models, tur.Model)
 						}
+					case "response_item":
+						if title == "" {
+							var ri struct {
+								Type    string `json:"type"`
+								Role    string `json:"role"`
+								Content []struct {
+									Text string `json:"text"`
+								} `json:"content"`
+							}
+							if json.Unmarshal(env.Payload, &ri) == nil && ri.Type == "message" && ri.Role == "user" {
+								var sb strings.Builder
+								for _, c := range ri.Content {
+									sb.WriteString(c.Text)
+								}
+								if cleaned := makeTitle(sb.String(), opts, nil); cleaned != "" {
+									title = cleaned
+								}
+							}
+						}
 					case "event_msg":
 						var em struct {
-							Type string `json:"type"`
-							Item *struct {
+							Type    string `json:"type"`
+							Message string `json:"message"`
+							Item    *struct {
 								Type    string `json:"type"`
 								Content []struct {
 									Text string `json:"text"`
 								} `json:"content"`
 							} `json:"item"`
 						}
-						if json.Unmarshal(env.Payload, &em) == nil && em.Type == "item_completed" && em.Item != nil &&
-							strings.EqualFold(em.Item.Type, "UserMessage") && title == "" {
-							var sb strings.Builder
-							for _, c := range em.Item.Content {
-								sb.WriteString(c.Text)
-							}
-							if s := strings.TrimSpace(sb.String()); s != "" {
-								title = makeTitle(s, opts, nil)
+						if json.Unmarshal(env.Payload, &em) == nil && title == "" {
+							if em.Type == "item_completed" && em.Item != nil && strings.EqualFold(em.Item.Type, "UserMessage") {
+								var sb strings.Builder
+								for _, c := range em.Item.Content {
+									sb.WriteString(c.Text)
+								}
+								if cleaned := makeTitle(sb.String(), opts, nil); cleaned != "" {
+									title = cleaned
+								}
+							} else if em.Type == "user_message" && strings.TrimSpace(em.Message) != "" {
+								if cleaned := makeTitle(em.Message, opts, nil); cleaned != "" {
+									title = cleaned
+								}
 							}
 						}
 					}
 				}
 			}
+		}
+		if readErr == io.EOF {
+			reachedEOF = true
+			break
 		}
 		if readErr != nil {
 			break
@@ -508,11 +535,22 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 	}
 
 	mtime := fi.ModTime().UTC()
+	if reachedEOF && lastHeaderTS != "" {
+		updatedISO = lastHeaderTS
+	} else if t0, ok0 := parseTimestamp(startedISO); ok0 && mtime.Before(t0) {
+		if lastHeaderTS != "" {
+			updatedISO = lastHeaderTS
+		} else {
+			updatedISO = startedISO
+		}
+	} else {
+		updatedISO = mtime.Format(time.RFC3339)
+	}
 	if startedISO == "" {
-		startedISO = mtime.Format(time.RFC3339)
+		startedISO = updatedISO
 	}
 	if updatedISO == "" {
-		updatedISO = mtime.Format(time.RFC3339)
+		updatedISO = startedISO
 	}
 	var wallDur *int64
 	if t0, ok0 := parseTimestamp(startedISO); ok0 {
@@ -1260,6 +1298,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 						var em struct {
 							Type            string `json:"type"`
 							TurnID          string `json:"turn_id"`
+							Message         string `json:"message"`
 							ModelContextWin *int64 `json:"model_context_window"`
 							DurationMs      *int64 `json:"duration_ms"`
 							TTFTMs          *int64 `json:"time_to_first_token_ms"`
@@ -1280,6 +1319,10 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							break
 						}
 						switch em.Type {
+						case "user_message":
+							if title == "" && strings.TrimSpace(em.Message) != "" {
+								title = makeTitle(em.Message, opts, redactCounts)
+							}
 						case "task_started":
 							if em.ModelContextWin != nil && *em.ModelContextWin > 0 {
 								currentContextWindow = copyInt64Ptr(em.ModelContextWin)
@@ -1820,11 +1863,15 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 			}
 		}
 	}
-	if startedISO == "" {
-		startedISO = mtime.Format(time.RFC3339)
-	}
 	if updatedISO == "" {
-		updatedISO = mtime.Format(time.RFC3339)
+		if startedISO != "" {
+			updatedISO = startedISO
+		} else {
+			updatedISO = mtime.Format(time.RFC3339)
+		}
+	}
+	if startedISO == "" {
+		startedISO = updatedISO
 	}
 	var extentMs *int64
 	if wallDur != nil {

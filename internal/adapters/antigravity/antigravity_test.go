@@ -330,3 +330,74 @@ func assertInt64Ptr(t *testing.T, label string, got *int64, want int64) {
 		t.Errorf("%s = %d, want %d", label, *got, want)
 	}
 }
+
+func TestAntigravityMultiTurnChronologicalOrderAndCleanTitle(t *testing.T) {
+	tmpRoot := t.TempDir()
+	logPath := filepath.Join(tmpRoot, "brain", "conv-multi-01", ".system_generated", "logs", "transcript_full.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T11:00:00Z","content":"<USER_REQUEST>\nFix parser panic\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T11:00:02Z","model":"gemini-3-pro","input_tokens":1000,"cache_read_tokens":5000,"output_tokens":100,"tool_calls":[{"name":"read_file","args":{"Path":"/tmp/a.go"}}]}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-25T11:00:04Z","content":"package a"}`,
+		`{"step_index":3,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T11:02:00Z","content":"Run tests"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T11:02:03Z","model":"gemini-3-pro","input_tokens":1200,"cache_read_tokens":6000,"output_tokens":90,"tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./..."}}]}`,
+		`{"step_index":5,"type":"GENERIC","status":"DONE","created_at":"2026-12-25T11:02:06Z","content":"PASS","exit_code":0}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New()
+	sums, err := a.Discover([]string{tmpRoot}, adapters.DefaultParseOptions())
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("Discover got %d, err=%v", len(sums), err)
+	}
+	if sums[0].Title != "Fix parser panic" {
+		t.Fatalf("Discover Title=%q want 'Fix parser panic'", sums[0].Title)
+	}
+	if sums[0].UpdatedAtISO == "" || sums[0].SourceMtimeUnix <= 0 || sums[0].SourceSizeBytes <= 0 {
+		t.Fatalf("Discover missing Explorer metadata: %+v", sums[0])
+	}
+
+	sess, err := a.Parse(sums[0], adapters.DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if sess.Title != "Fix parser panic" {
+		t.Fatalf("Parse Title=%q want 'Fix parser panic'", sess.Title)
+	}
+
+	seen := make(map[string]int, len(sess.Spans))
+	var t1Pos, r1Pos, tool1Pos, t2Pos, r2Pos, tool2Pos int = -1, -1, -1, -1, -1, -1
+	var turn1Span ir.TraceSpan
+	for i, sp := range sess.Spans {
+		if sp.ParentSpanID != "" {
+			pPos, ok := seen[sp.ParentSpanID]
+			if !ok || pPos >= i {
+				t.Fatalf("span[%d] %s has parent %q not emitted before it", i, sp.SpanID, sp.ParentSpanID)
+			}
+		}
+		seen[sp.SpanID] = i
+		switch {
+		case sp.Kind == ir.SpanTurn && strings.HasPrefix(sp.Label, "Turn 1"):
+			t1Pos = i
+			turn1Span = sp
+		case sp.Kind == ir.SpanTurn && strings.HasPrefix(sp.Label, "Turn 2"):
+			t2Pos = i
+		case sp.Kind == ir.SpanModelRound && sp.RoundIndex != nil && *sp.RoundIndex == 0:
+			r1Pos = i
+		case sp.Kind == ir.SpanModelRound && sp.RoundIndex != nil && *sp.RoundIndex == 1:
+			r2Pos = i
+		case sp.Kind == ir.SpanToolCall && sp.RoundIndex != nil && *sp.RoundIndex == 0:
+			tool1Pos = i
+		case sp.Kind == ir.SpanToolCall && sp.RoundIndex != nil && *sp.RoundIndex == 1:
+			tool2Pos = i
+		}
+	}
+	if !(t1Pos >= 0 && t1Pos < r1Pos && r1Pos < tool1Pos && tool1Pos < t2Pos && t2Pos < r2Pos && r2Pos < tool2Pos) {
+		t.Fatalf("Antigravity spans out of order: t1=%d r1=%d tool1=%d t2=%d r2=%d tool2=%d", t1Pos, r1Pos, tool1Pos, t2Pos, r2Pos, tool2Pos)
+	}
+	assertInt64Ptr(t, "turn1Span.DurationMs", turn1Span.DurationMs, 4000)
+}

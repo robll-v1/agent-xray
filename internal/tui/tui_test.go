@@ -33,6 +33,40 @@ type fakeBackend struct {
 	compareAligns    []string
 }
 
+type fakeHandoffBackend struct {
+	*fakeBackend
+	handoffCalls []struct {
+		sessionID string
+		opts      adapters.ParseOptions
+		lang      string
+	}
+	handoffLines int
+	handoffErr   error
+}
+
+var _ HandoffExporter = (*fakeHandoffBackend)(nil)
+
+func (h *fakeHandoffBackend) CopyHandoff(session *ir.TraceSession, opts adapters.ParseOptions, lang string) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	id := ""
+	if session != nil {
+		id = session.ID
+	}
+	h.handoffCalls = append(h.handoffCalls, struct {
+		sessionID string
+		opts      adapters.ParseOptions
+		lang      string
+	}{sessionID: id, opts: opts, lang: lang})
+	if h.handoffErr != nil {
+		return 0, h.handoffErr
+	}
+	if h.handoffLines <= 0 {
+		return 22, nil
+	}
+	return h.handoffLines, nil
+}
+
 func newFakeBackend() *fakeBackend {
 	s1 := makeCodex1790Session(true)
 	s2 := makeKiroNilSession()
@@ -231,6 +265,7 @@ func (f *fakeBackend) WatchSession(ctx context.Context, _ ir.TraceSessionSummary
 }
 
 func makeCodex1790Session(redact bool) *ir.TraceSession {
+	now := time.Now().Format(time.RFC3339)
 	preview := "Bearer [REDACTED:bearer] 正在读取 lock_table.go 排查锁表死锁"
 	if !redact {
 		preview = "Bearer sk-proj-UNREDACTED-LOCAL-TEST 正在读取 lock_table.go"
@@ -240,14 +275,16 @@ func makeCodex1790Session(redact bool) *ir.TraceSession {
 			ID:              "codex-1790",
 			Agent:           ir.AgentCodex,
 			NativeSessionID: "rollout-1790",
-			Title:           "修复锁服务死锁与上下文压缩抖动 (#1790)",
+			Title:           "Implement, verify, and ship PR #34934 lockservice fix (#1790)",
 			CWD:             "/repo/matrixone",
 			Models:          []string{"gpt-5.4"},
 			SourcePath:      "/tmp/codex/rollout-1790.jsonl",
 			SourceFormat:    ir.FormatJSONL,
+			SourceSizeBytes: 5_350_000,
+			UpdatedAtISO:    now,
 			WallDurationMs:  ir.Int64Ptr(420000),
 			RoundCount:      ir.IntPtr(6),
-			ToolCallCount:   ir.IntPtr(4),
+			ToolCallCount:   ir.IntPtr(5),
 			Integrity:       ir.IntegrityConsistent,
 			HeadlineHealth:  ir.HealthCritical,
 		},
@@ -329,6 +366,24 @@ func makeCodex1790Session(redact bool) *ir.TraceSession {
 					ArgsPreview: preview, OutputPreview: "package lockservice // 中文注释测试",
 				},
 			},
+			{
+				SpanID: "sp-edit-1", ParentSpanID: "sp-r2", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "edit: pkg/lockservice/worker.go",
+				RoundIndex: ir.IntPtr(1), StartOffsetMs: ir.Int64Ptr(16100), EndOffsetMs: ir.Int64Ptr(16500), DurationMs: ir.Int64Ptr(400),
+				Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true,
+				Tool: &ir.ToolSpanDetail{
+					ToolName: "edit_file", ToolCategory: ir.ToolWriteEdit, CallID: "call-3",
+					TargetPath: "pkg/lockservice/worker.go", OutputBytes: ir.Int64Ptr(2048),
+				},
+			},
+			{
+				SpanID: "sp-edit-2", ParentSpanID: "sp-r3", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "edit: pkg/lockservice/worker.go",
+				RoundIndex: ir.IntPtr(2), StartOffsetMs: ir.Int64Ptr(28200), EndOffsetMs: ir.Int64Ptr(28500), DurationMs: ir.Int64Ptr(300),
+				Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true,
+				Tool: &ir.ToolSpanDetail{
+					ToolName: "edit_file", ToolCategory: ir.ToolWriteEdit, CallID: "call-4",
+					TargetPath: "pkg/lockservice/worker.go", OutputBytes: ir.Int64Ptr(1024),
+				},
+			},
 			{SpanID: "sp-open-hist", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "unresolved_tail_span", RoundIndex: ir.IntPtr(5), StartOffsetMs: ir.Int64Ptr(70000), DurationMs: nil, Outcome: ir.OutcomeUnknown, StartObserved: true, TerminalObserved: false},
 			{SpanID: "sp-sub-1", ClockDomainID: "sub-1", Kind: ir.SpanSubagent, Label: "subagent: 验证锁等待队列", StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(45000), DurationMs: ir.Int64Ptr(45000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
 		},
@@ -385,13 +440,14 @@ func makeCodex1790Session(redact bool) *ir.TraceSession {
 			PeakContextTokens:    ir.Int64Ptr(188000),
 			PeakContextBasis:     ir.OccupancyProviderMeasured,
 			PeakOverlapPerDomain: map[string]*int{"root": ir.IntPtr(2)},
-			TotalToolOutputBytes: 212992,
+			TotalToolOutputBytes: 216064,
 		},
 		Redacted: redact,
 	}
 }
 
 func makeKiroNilSession() *ir.TraceSession {
+	yesterday := time.Now().Add(-30 * time.Hour).Format(time.RFC3339)
 	return &ir.TraceSession{
 		TraceSessionSummary: ir.TraceSessionSummary{
 			ID:              "kiro-nil",
@@ -401,6 +457,8 @@ func makeKiroNilSession() *ir.TraceSession {
 			Models:          []string{"claude-sonnet-4"},
 			SourcePath:      "/tmp/kiro/cli-001.json",
 			SourceFormat:    ir.FormatJSONPair,
+			SourceSizeBytes: 3_040_000,
+			UpdatedAtISO:    yesterday,
 			WallDurationMs:  nil,
 			RoundCount:      ir.IntPtr(2),
 			ToolCallCount:   ir.IntPtr(1),
@@ -460,6 +518,8 @@ func makeClaudeCleanSession() *ir.TraceSession {
 			Models:          []string{"claude-opus-4"},
 			SourcePath:      "/tmp/claude/cld-uuid-99.jsonl",
 			SourceFormat:    ir.FormatJSONL,
+			SourceSizeBytes: 640_000,
+			UpdatedAtISO:    time.Now().Add(-3 * 24 * time.Hour).Format(time.RFC3339),
 			WallDurationMs:  ir.Int64Ptr(180000),
 			RoundCount:      ir.IntPtr(2),
 			ToolCallCount:   ir.IntPtr(1),
@@ -504,6 +564,8 @@ func makeChineseAstraSession() *ir.TraceSession {
 			Models:          []string{"kimi-k3.1-pro"},
 			SourcePath:      "/tmp/astra/zh-001.jsonl",
 			SourceFormat:    ir.FormatJSONL,
+			SourceSizeBytes: 220_000,
+			UpdatedAtISO:    time.Now().Add(-10 * 24 * time.Hour).Format(time.RFC3339),
 			WallDurationMs:  ir.Int64Ptr(95000),
 			RoundCount:      ir.IntPtr(1),
 			ToolCallCount:   ir.IntPtr(1),
@@ -538,7 +600,7 @@ func makeChineseAstraSession() *ir.TraceSession {
 	}
 }
 
-// execCmd runs synchronous or batched tea.Cmds deterministically inside unit tests.
+// applyCmd runs synchronous or batched tea.Cmds deterministically inside unit tests.
 func applyCmd(t *testing.T, m Model, cmd tea.Cmd) Model {
 	t.Helper()
 	if cmd == nil {
@@ -573,6 +635,8 @@ func sendKey(t *testing.T, m Model, key string) (Model, tea.Cmd) {
 		msg = tea.KeyMsg{Type: tea.KeyEnter}
 	case "esc":
 		msg = tea.KeyMsg{Type: tea.KeyEsc}
+	case "backspace":
+		msg = tea.KeyMsg{Type: tea.KeyBackspace}
 	case "tab":
 		msg = tea.KeyMsg{Type: tea.KeyTab}
 	case "shift+tab":
@@ -611,18 +675,31 @@ func sendMouse(m Model, x, y int, btn tea.MouseButton, action tea.MouseAction) (
 	return next.(Model), cmd
 }
 
-func bootTestModel(t *testing.T, fb *fakeBackend, w, h int) Model {
+// bootIndexModel initializes the model in its default ViewIndex state with sessions loaded.
+func bootIndexModel(t *testing.T, b Backend, opts Options, w, h int) Model {
 	t.Helper()
-	return bootTestModelWithOptions(t, fb, Options{Redact: true}, w, h)
-}
-
-func bootTestModelWithOptions(t *testing.T, fb *fakeBackend, opts Options, w, h int) Model {
-	t.Helper()
-	m := NewModelWithOptions(fb, opts)
+	m := NewModelWithOptions(b, opts)
 	nm, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	m = nm.(Model)
 	m = applyCmd(t, m, m.Init())
 	return m
+}
+
+// bootDetailModel boots in ViewIndex and presses Enter on row 0 to enter full-screen ViewDetail.
+func bootDetailModel(t *testing.T, b Backend, opts Options, w, h int) Model {
+	t.Helper()
+	m := bootIndexModel(t, b, opts, w, h)
+	m, cmd := sendKey(t, m, "enter")
+	return applyCmd(t, m, cmd)
+}
+
+func containsBrailleInk(s string) bool {
+	for _, r := range s {
+		if r >= 0x2801 && r <= 0x28FF {
+			return true
+		}
+	}
+	return false
 }
 
 func TestFormattersEpistemicHonesty(t *testing.T) {
@@ -669,6 +746,192 @@ func TestFormattersEpistemicHonesty(t *testing.T) {
 	}
 }
 
+func TestMasterDetailFlowIndexToDetailAndBackPreservesState(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootIndexModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
+
+	// 1. Default startup lands in 100% full-width ViewIndex with ZERO background LoadSession calls!
+	if m.viewMode != ViewIndex {
+		t.Fatalf("expected startup viewMode=ViewIndex, got %v", m.viewMode)
+	}
+	fb.mu.Lock()
+	bootLoads := len(fb.loadIDs)
+	fb.mu.Unlock()
+	if bootLoads != 0 {
+		t.Fatalf("ViewIndex boot must perform 0 background LoadSession calls, got %d", bootLoads)
+	}
+
+	idxPlain := ansi.Strip(m.View())
+	if strings.Contains(idxPlain, "代…") {
+		t.Fatalf("ViewIndex truncated CJK column header '代理' to '代…':\n%s", idxPlain)
+	}
+	for _, want := range []string{
+		"agent-xray", "今日 1", "近7天 3", "脱敏",
+		"● 会话", "a:全部", "/ 搜索",
+		"时间", "代理", "任务标题 / 仓库", "模型", "规模", "状态",
+		"matrixone · Implement, verify, and ship PR #34934 lockservice fix (#1790)",
+		"gpt-5.4", "5.1M · 6r",
+		"路径 /repo/matrixone",
+	} {
+		if !strings.Contains(idxPlain, want) {
+			t.Fatalf("ViewIndex missing %q:\n%s", want, idxPlain)
+		}
+	}
+
+	// 2. Rapid scrolling in ViewIndex (j/k/G/g/Space/b/wheel) stays 0ms instant with ZERO LoadSession storms!
+	m, cmd := sendKey(t, m, "j")
+	if cmd != nil || m.explorerCursor != 1 {
+		t.Fatalf("ViewIndex 'j' expected nil cmd & cursor=1, got cmd=%v cursor=%d", cmd != nil, m.explorerCursor)
+	}
+	m, cmd = sendKey(t, m, "G")
+	if cmd != nil || m.explorerCursor != 3 {
+		t.Fatalf("ViewIndex 'G' expected nil cmd & cursor=3, got cmd=%v cursor=%d", cmd != nil, m.explorerCursor)
+	}
+	m, cmd = sendKey(t, m, "g")
+	if cmd != nil || m.explorerCursor != 0 {
+		t.Fatalf("ViewIndex 'g' expected nil cmd & cursor=0, got cmd=%v cursor=%d", cmd != nil, m.explorerCursor)
+	}
+	m, cmd = sendMouse(m, 40, 10, tea.MouseButtonWheelDown, tea.MouseActionPress)
+	if cmd != nil || m.explorerCursor != 3 {
+		t.Fatalf("ViewIndex wheel down expected nil cmd & cursor=3, got cmd=%v cursor=%d", cmd != nil, m.explorerCursor)
+	}
+	m, _ = sendKey(t, m, "k") // cursor=2 (claude-clean)
+	fb.mu.Lock()
+	browseLoads := len(fb.loadIDs)
+	fb.mu.Unlock()
+	if browseLoads != 0 {
+		t.Fatalf("scrolling ViewIndex must NEVER trigger LoadSession, got %d calls", browseLoads)
+	}
+
+	// 3. Press Enter on row 2 -> immediately loads claude-clean and enters 100% full-screen ViewDetail!
+	m, cmd = sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+	if m.viewMode != ViewDetail || m.currentSession == nil || m.currentSession.ID != "claude-clean" {
+		t.Fatalf("Enter on ViewIndex row 2 failed: mode=%v sess=%v", m.viewMode, m.currentSession)
+	}
+	layout := m.computeLayout()
+	if layout.explorer.visible || layout.main.width() != 140 {
+		t.Fatalf("ViewDetail default must be pure 100%% full-screen (140 cols), got explorer=%v mainW=%d",
+			layout.explorer.visible, layout.main.width())
+	}
+
+	// 4. Press Esc (when Help & Inspector are closed) -> pops smoothly back to ViewIndex preserving exact cursor=2!
+	m, _ = sendKey(t, m, "esc")
+	if m.viewMode != ViewIndex || m.explorerCursor != 2 {
+		t.Fatalf("Esc from ViewDetail must restore ViewIndex with cursor=2, got mode=%v cursor=%d", m.viewMode, m.explorerCursor)
+	}
+
+	// 5. Press '2' directly on ViewIndex -> loads highlighted session and enters ViewDetail on Tab 2 (时间轴)!
+	m, cmd = sendKey(t, m, "2")
+	m = applyCmd(t, m, cmd)
+	if m.viewMode != ViewDetail || m.activeTab != TabWaterfall {
+		t.Fatalf("pressing '2' from ViewIndex expected ViewDetail+TabWaterfall, got mode=%v tab=%v", m.viewMode, m.activeTab)
+	}
+
+	// 6. Press Backspace -> pops back to ViewIndex preserving cursor=2!
+	m, _ = sendKey(t, m, "backspace")
+	if m.viewMode != ViewIndex || m.explorerCursor != 2 {
+		t.Fatalf("Backspace from ViewDetail expected ViewIndex cursor=2, got mode=%v cursor=%d", m.viewMode, m.explorerCursor)
+	}
+
+	// 7. Search '/' in ViewIndex, enter Detail, press Esc -> search query is preserved!
+	m, _ = sendKey(t, m, "/")
+	for _, ch := range "kiro" {
+		m, _ = sendKey(t, m, string(ch))
+	}
+	m, _ = sendKey(t, m, "enter")
+	if m.searchActive || m.searchQuery != "kiro" || len(m.filtered) != 1 {
+		t.Fatalf("ViewIndex search failed: active=%v query=%q len=%d", m.searchActive, m.searchQuery, len(m.filtered))
+	}
+	m, cmd = sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+	if m.viewMode != ViewDetail || m.currentSession.ID != "kiro-nil" {
+		t.Fatalf("opening filtered kiro session failed")
+	}
+	m, _ = sendKey(t, m, "esc")
+	if m.viewMode != ViewIndex || m.searchQuery != "kiro" || len(m.filtered) != 1 {
+		t.Fatalf("returning to ViewIndex must preserve searchQuery='kiro', got mode=%v q=%q len=%d", m.viewMode, m.searchQuery, len(m.filtered))
+	}
+	// Esc on ViewIndex clears search query back to all 4 sessions.
+	m, _ = sendKey(t, m, "esc")
+	if m.searchQuery != "" || len(m.filtered) != 4 {
+		t.Fatalf("Esc on ViewIndex should clear search back to 4 sessions, got q=%q len=%d", m.searchQuery, len(m.filtered))
+	}
+
+	// 8. Toast auto-clears across view/tab transitions & navigation, and opening a DIFFERENT session defaults to Tab 1 (概览)!
+	m, _ = sendKey(t, m, "a") // sets filter toast in ViewIndex
+	if m.toast == "" {
+		t.Fatalf("expected agent filter toast in ViewIndex")
+	}
+	m, _ = sendKey(t, m, "a") // back to codex? cycle back to ALL
+	for m.agentFilter != "" {
+		m, _ = sendKey(t, m, "a")
+	}
+	// Open session 0 (codex-1790) while toast is active -> toast MUST clear and footer shows ViewDetail shortcuts!
+	m.explorerCursor = 0
+	m, cmd = sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+	if m.toast != "" {
+		t.Fatalf("entering ViewDetail must clear stale ViewIndex toast, got %q", m.toast)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "x 交接") {
+		t.Fatalf("ViewDetail footer should show contextual shortcuts after toast cleared:\n%s", ansi.Strip(m.View()))
+	}
+	// Press '2', press 'z' (sets Timeline scale toast), then press '3' -> toast MUST clear and show Tab 3 shortcuts!
+	m, _ = sendKey(t, m, "2")
+	m, _ = sendKey(t, m, "z")
+	if m.toast == "" {
+		t.Fatalf("expected Timeline scale toast after 'z'")
+	}
+	m, _ = sendKey(t, m, "3")
+	if m.toast != "" {
+		t.Fatalf("switching tabs must clear stale toast, got %q", m.toast)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "m 耗时/体积") {
+		t.Fatalf("Tab 3 footer should show 'm 耗时/体积' after toast cleared")
+	}
+	// While on Tab 3, Esc back to ViewIndex, select DIFFERENT session (row 2 claude-clean), Enter -> MUST land on TabECG (1 概览)!
+	m, _ = sendKey(t, m, "esc")
+	if m.viewMode != ViewIndex || m.toast != "" {
+		t.Fatalf("Esc to ViewIndex must clear toast, got mode=%v toast=%q", m.viewMode, m.toast)
+	}
+	m.explorerCursor = 2
+	m, cmd = sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+	if m.viewMode != ViewDetail || m.activeTab != TabECG || m.currentSession.ID != "claude-clean" {
+		t.Fatalf("opening a different session via Enter must default to TabECG (1 概览), got mode=%v tab=%v sess=%v",
+			m.viewMode, m.activeTab, m.currentSession)
+	}
+	// Set a toast via 's' and verify cursor/scroll navigation ('l', 'j') clears it cleanly.
+	m, _ = sendKey(t, m, "s")
+	if m.toast == "" {
+		t.Fatalf("expected ECG scale toast after 's'")
+	}
+	m, _ = sendKey(t, m, "j")
+	if m.toast != "" {
+		t.Fatalf("navigation key 'j' must clear stale toast, got %q", m.toast)
+	}
+	m, _ = sendKey(t, m, "esc")
+
+	// 9. Pin [A] via 'c' on row 0 directly from ViewIndex, move to row 1, press 'c' -> jumps straight into full-screen 4 对比!
+	m.explorerCursor = 0
+	m, cmd = sendKey(t, m, "c")
+	m = applyCmd(t, m, cmd)
+	if m.viewMode != ViewIndex || m.pinnedSummaryA == nil || m.pinnedSummaryA.ID != "codex-1790" {
+		t.Fatalf("first 'c' on ViewIndex should pin codex-1790 as [A] while staying in ViewIndex")
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "[A]") {
+		t.Fatalf("ViewIndex filter bar should show pinned [A] indicator")
+	}
+	m, _ = sendKey(t, m, "j")
+	m, cmd = sendKey(t, m, "c")
+	m = applyCmd(t, m, cmd)
+	if m.viewMode != ViewDetail || m.activeTab != TabDiff || m.diffReport == nil {
+		t.Fatalf("second 'c' on ViewIndex expected immediate full-screen TabDiff with diffReport, got mode=%v tab=%v report=%v",
+			m.viewMode, m.activeTab, m.diffReport != nil)
+	}
+}
+
 func TestCJKDisplayWidthSafetyMatrix(t *testing.T) {
 	sizes := [][2]int{
 		{80, 24},
@@ -683,26 +946,14 @@ func TestCJKDisplayWidthSafetyMatrix(t *testing.T) {
 		for _, sz := range sizes {
 			w, h := sz[0], sz[1]
 			fb := newFakeBackend()
-			m := bootTestModelWithOptions(t, fb, Options{Redact: true, Lang: lang}, w, h)
+			m := bootIndexModel(t, fb, Options{Redact: true, Lang: lang}, w, h)
 
-			// Pin session A (codex-1790 with heavy CJK text) and load session B (kiro-nil) so Diff renders full matrix.
-			m, _ = sendKey(t, m, "c")
-			m, cmd := sendKey(t, m, "j")
-			// Flush debounced load synchronously via Enter (0ms) so this matrix test stays blazingly fast!
-			_ = cmd
-			m, cmd = sendKey(t, m, "enter")
-			m = applyCmd(t, m, cmd)
-
-			// Return to codex-1790 for rich ECG/Waterfall/Audit/Inspector rendering while keeping Diff ready via re-checking Tab 4 below.
 			checkFrame := func(name string, view string) {
 				t.Helper()
 				if strings.Contains(view, "NaN") {
 					t.Fatalf("[%s] %dx%d %s rendered NaN", lang, w, h, name)
 				}
 				lines := strings.Split(view, "\n")
-				if len(lines) > h {
-					t.Fatalf("[%s] %dx%d %s line count = %d > %d", lang, w, h, name, len(lines), h)
-				}
 				if len(lines) != h {
 					t.Fatalf("[%s] %dx%d %s line count = %d, want exact %d", lang, w, h, name, len(lines), h)
 				}
@@ -716,34 +967,42 @@ func TestCJKDisplayWidthSafetyMatrix(t *testing.T) {
 				}
 			}
 
-			// Tab 4 Diff (A=codex-1790 vs B=kiro-nil).
-			m, _ = sendKey(t, m, "4")
+			// 1. ViewIndex full-screen check.
+			checkFrame("view-index", m.View())
+
+			// 2. Pin A (codex-1790) + c on B (kiro-nil) -> Tab 4 Diff.
+			m, cmd := sendKey(t, m, "c")
+			m = applyCmd(t, m, cmd)
+			m, _ = sendKey(t, m, "j")
+			m, cmd = sendKey(t, m, "c")
+			m = applyCmd(t, m, cmd)
 			checkFrame("tab-diff", m.View())
 
-			// Switch back to codex-1790 immediately via click/Enter.
-			m.focus = FocusExplorer
+			// 3. Return to ViewIndex and open codex-1790 in ViewDetail.
+			m, _ = sendKey(t, m, "esc")
 			m.explorerCursor = 0
 			m, cmd = sendKey(t, m, "enter")
 			m = applyCmd(t, m, cmd)
 
-			for _, tc := range []struct {
-				key  string
-				name string
-			}{
-				{"1", "tab-ecg"},
-				{"2", "tab-waterfall"},
-				{"3", "tab-audit"},
-			} {
-				m, _ = sendKey(t, m, tc.key)
-				checkFrame(tc.name, m.View())
-			}
+			// Tab 1: Overview (Braille ECG + Human Story).
+			m, _ = sendKey(t, m, "1")
+			checkFrame("tab-overview-ecg", m.View())
 
-			// Waterfall tree mode.
+			// Tab 2: Timeline + Tree.
 			m, _ = sendKey(t, m, "2")
+			checkFrame("tab-timeline", m.View())
 			m, _ = sendKey(t, m, "t")
-			checkFrame("waterfall-tree", m.View())
+			checkFrame("tab-tree", m.View())
+			m, _ = sendKey(t, m, "t")
+
+			// Tab 3: Hotspots (Time & Bytes).
+			m, _ = sendKey(t, m, "3")
+			checkFrame("tab-hotspots-time", m.View())
+			m, _ = sendKey(t, m, "m")
+			checkFrame("tab-hotspots-bytes", m.View())
 
 			// Inspector open + raw CJK payload loaded.
+			m, _ = sendKey(t, m, "2")
 			m, _ = sendKey(t, m, "i")
 			checkFrame("inspector-open", m.View())
 			m, cmd = sendKey(t, m, "L")
@@ -763,7 +1022,7 @@ func TestDefaultChineseAndRuntimeLanguageToggle(t *testing.T) {
 	// Before sessionsLoadedMsg arrives, startup must show scanning state instead of empty state.
 	raw := NewModelWithOptions(fb, Options{Redact: true})
 	if !raw.loadingSessions {
-		t.Fatalf("expected loadingSessions=true initially in NewModelWithOptions")
+		t.Fatalf("expected loadingSessions=true initially")
 	}
 	if !raw.isZH() {
 		t.Fatalf("expected default language to be Chinese ('zh'), got %q", raw.lang)
@@ -778,18 +1037,20 @@ func TestDefaultChineseAndRuntimeLanguageToggle(t *testing.T) {
 		t.Fatalf("must not flash empty state while loadingSessions=true")
 	}
 
-	// Complete boot and verify Chinese tabs, KPI strip, pane titles, and status indicators.
+	// Complete boot in ViewIndex, then enter ViewDetail on codex-1790.
 	m := applyCmd(t, raw, raw.Init())
+	m, cmd := sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+
 	zhPlain := ansi.Strip(m.View())
 	for _, want := range []string{
-		"agent-xray", "● 心电图", "瀑布图", "体检(3)", "对比",
+		"← 会话", "● 1 概览", "2 时间轴", "3 热点(3)", "4 对比",
 		"脱敏", "快照", "缺口 1",
-		"● 会话", "上下文心电图",
-		"耗时", "输入", "输出", "缓存", "峰值", "压缩", "严重",
-		"cdx", "kir", "cld", "ast",
+		"概览 · 上下文心电图",
+		"活跃", "跨度", "输入", "输出", "缓存", "峰值", "压缩", "严重",
 	} {
 		if !strings.Contains(zhPlain, want) {
-			t.Fatalf("default Chinese UI missing %q:\n%s", want, zhPlain)
+			t.Fatalf("default Chinese ViewDetail missing %q:\n%s", want, zhPlain)
 		}
 	}
 
@@ -799,7 +1060,7 @@ func TestDefaultChineseAndRuntimeLanguageToggle(t *testing.T) {
 		t.Fatalf("expected lang=en after 'y', got %q", m.lang)
 	}
 	enPlain := ansi.Strip(m.View())
-	for _, want := range []string{"● ECG", "Waterfall", "Audit(3)", "Diff", "redact", "snap", "Sessions", "Context ECG"} {
+	for _, want := range []string{"← Sessions", "● 1 Overview", "2 Timeline", "3 Hotspots(3)", "4 Diff", "redact", "snap"} {
 		if !strings.Contains(enPlain, want) {
 			t.Fatalf("English UI after 'y' toggle missing %q:\n%s", want, enPlain)
 		}
@@ -815,116 +1076,91 @@ func TestDefaultChineseAndRuntimeLanguageToggle(t *testing.T) {
 	}
 }
 
-func TestLayoutDeCrowdAndResponsiveInspector(t *testing.T) {
+func TestResponsiveInspectorAndOptionalQuickSwitcherRail(t *testing.T) {
 	fb := newFakeBackend()
 
-	// 1. At 120x36 (< 136 cols): Inspector auto-hides Explorer temporarily, restoring on close!
-	m := bootTestModel(t, fb, 120, 36)
+	// 1. At 120x36: ViewDetail is 100% full-screen (no permanent sidebar!).
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 120, 36)
 	l0 := m.computeLayout()
 	if l0.bodyY != 3 {
 		t.Fatalf("Header must be strictly 3 lines (TopBar + KPI + Hairline), got bodyY=%d", l0.bodyY)
 	}
-	if !l0.explorer.visible || !l0.main.visible || l0.inspector.visible {
-		t.Fatalf("unexpected initial 120x36 layout: %+v", l0)
-	}
-	if len(l0.dividers) != 1 || l0.dividers[0] != l0.explorer.x1 {
-		t.Fatalf("expected single vertical hairline divider at explorer.x1=%d, got %v", l0.explorer.x1, l0.dividers)
+	if l0.explorer.visible || !l0.main.visible || l0.inspector.visible || l0.main.width() != 120 {
+		t.Fatalf("expected pure 120-col full-screen ViewDetail, got %+v", l0)
 	}
 
+	// Opening Inspector at 120x36 gives generous side-by-side Main + Inspector!
 	m, _ = sendKey(t, m, "2")
 	m, _ = sendKey(t, m, "i")
 	lOpen := m.computeLayout()
-	if lOpen.explorer.visible {
-		t.Fatalf("expected Explorer auto-hidden when Inspector opens at 120 cols (< 136)")
-	}
 	if !lOpen.main.visible || !lOpen.inspector.visible || lOpen.inspectorOverlay {
 		t.Fatalf("expected Main + Inspector split at 120 cols, got %+v", lOpen)
 	}
-	if lOpen.main.width() < 50 || lOpen.inspector.width() < 38 {
+	if lOpen.main.width() < 60 || lOpen.inspector.width() < 38 {
 		t.Fatalf("expected generous pane widths at 120 cols, got main=%d insp=%d", lOpen.main.width(), lOpen.inspector.width())
-	}
-
-	// Closing Inspector automatically restores Explorer!
-	m, _ = sendKey(t, m, "esc")
-	lClosed := m.computeLayout()
-	if !lClosed.explorer.visible || lClosed.inspector.visible {
-		t.Fatalf("expected Explorer restored after closing Inspector, got %+v", lClosed)
 	}
 
 	// 2. At 80x24 (< 96 cols): Inspector overlays Main with clear Esc 返回 header!
 	nm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = nm.(Model)
-	m, _ = sendKey(t, m, "i")
 	lNarrow := m.computeLayout()
-	if !lNarrow.inspectorOverlay || lNarrow.main.visible || lNarrow.explorer.visible {
+	if !lNarrow.inspectorOverlay || lNarrow.main.visible {
 		t.Fatalf("expected Inspector overlay at 80x24 (< 96), got %+v", lNarrow)
 	}
-	narrowPlain := ansi.Strip(m.View())
-	if !strings.Contains(narrowPlain, "Esc 返回") {
-		t.Fatalf("expected Esc 返回 header in narrow overlay Inspector:\n%s", narrowPlain)
+	if !strings.Contains(ansi.Strip(m.View()), "Esc 返回") {
+		t.Fatalf("expected Esc 返回 header in narrow overlay Inspector")
 	}
 
-	// 3. At 140x40 (>= 136 cols): Explorer + Main + Inspector all coexist cleanly!
+	// 3. At 140x40 (>= 140 cols): pressing '[' toggles optional collapsible quick-switcher rail!
 	nm, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	m = nm.(Model)
-	lWide := m.computeLayout()
-	if !lWide.explorer.visible || !lWide.main.visible || !lWide.inspector.visible {
-		t.Fatalf("expected 3-pane layout at 140x40, got %+v", lWide)
+	m, _ = sendKey(t, m, "esc") // close Inspector
+	if m.computeLayout().explorer.visible {
+		t.Fatalf("expected quick-switcher rail hidden by default at 140x40")
+	}
+	m, _ = sendKey(t, m, "[")
+	lRail := m.computeLayout()
+	if !lRail.explorer.visible || !lRail.main.visible {
+		t.Fatalf("expected '[' at 140x40 to toggle optional quick-switcher rail, got %+v", lRail)
+	}
+	m, _ = sendKey(t, m, "[")
+	if m.computeLayout().explorer.visible {
+		t.Fatalf("expected second '[' to collapse quick-switcher rail back to 100%% full-screen")
 	}
 }
 
-func TestDebouncedExplorerLoadAndCancellation(t *testing.T) {
+func TestDebouncedQuickSwitcherLoadAndCancellation(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
-	fb.mu.Lock()
-	initialLoads := len(fb.loadIDs)
-	fb.mu.Unlock()
-	if initialLoads != 1 {
-		t.Fatalf("expected 1 initial auto-load, got %d", initialLoads)
-	}
+	// Open optional quick-switcher rail on 140x40 and focus it.
+	m, _ = sendKey(t, m, "[")
+	m.focus = FocusExplorer
 
-	// Rapid j, j in Explorer: cursor updates at 0ms, inline loading indicator appears,
-	// currentSession is NOT blanked, and stale debounce message is dropped!
+	// Rapid j, j in rail: cursor updates at 0ms, stale debounce ignored, only final target loaded!
 	m, cmd1 := sendKey(t, m, "j")
-	if m.explorerCursor != 1 {
-		t.Fatalf("expected immediate cursor=1, got %d", m.explorerCursor)
+	if m.explorerCursor != 1 || m.currentSession.ID != "codex-1790" {
+		t.Fatalf("rail debounce must update cursor immediately without blanking currentSession")
 	}
-	if m.currentSession == nil || m.currentSession.ID != "codex-1790" {
-		t.Fatalf("UI must not blank currentSession while debouncing")
-	}
-	if !strings.Contains(ansi.Strip(m.View()), "正在解析…") {
-		t.Fatalf("expected subtle inline loading indicator while switching sessions")
-	}
-
-	// Move again immediately before cmd1 fires!
 	m, cmd2 := sendKey(t, m, "j")
 	if m.explorerCursor != 2 {
 		t.Fatalf("expected immediate cursor=2, got %d", m.explorerCursor)
 	}
+	_ = cmd1
 
-	// Even if stale debounce msg from cmd1 arrives, it MUST be ignored!
 	staleMsg := loadDebounceMsg{seq: m.debounceSeq - 1, summary: m.filtered[1]}
 	next, staleFollow := m.Update(staleMsg)
 	m = next.(Model)
 	if staleFollow != nil {
 		t.Fatalf("stale loadDebounceMsg must be ignored without firing LoadSession")
 	}
-	_ = cmd1
 
-	// Fire latest debounce (cmd2) -> loads ONLY session 2 (claude-clean)!
 	m = applyCmd(t, m, cmd2)
 	if m.currentSession == nil || m.currentSession.ID != "claude-clean" {
 		t.Fatalf("expected claude-clean loaded after final debounce, got %#v", m.currentSession)
 	}
-	fb.mu.Lock()
-	loadIDs := append([]string(nil), fb.loadIDs...)
-	fb.mu.Unlock()
-	if len(loadIDs) != 2 || loadIDs[1] != "claude-clean" {
-		t.Fatalf("expected exactly 1 debounced LoadSession for claude-clean, got %v", loadIDs)
-	}
 
-	// Test in-flight LoadSession context cancellation when moving cursor again!
+	// Test in-flight LoadSession cancellation when moving cursor again.
 	started := make(chan struct{})
 	canceled := make(chan struct{})
 	fb.mu.Lock()
@@ -937,145 +1173,457 @@ func TestDebouncedExplorerLoadAndCancellation(t *testing.T) {
 	}
 	fb.mu.Unlock()
 
-	// Dispatch immediate load of session 3 (astra-zh) in a goroutine via Enter.
 	m.explorerCursor = 3
 	m, immCmd := sendKey(t, m, "enter")
-	go func() {
-		_ = immCmd()
-	}()
+	go func() { _ = immCmd() }()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for in-flight LoadSession to start")
 	}
 
-	// Moving cursor in Explorer must immediately cancel the in-flight LoadSession context!
 	m.focus = FocusExplorer
 	m, _ = sendKey(t, m, "k")
 	select {
 	case <-canceled:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("expected moving Explorer cursor to cancel in-flight LoadSession context")
+		t.Fatalf("expected moving rail cursor to cancel in-flight LoadSession context")
 	}
 }
 
 func TestHoverAwareMouseWheelAndLeftClickHitTesting(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
-	layout := m.computeLayout()
+	m := bootIndexModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
-	// 1. Click Top Bar Tab 2 (Waterfall) using exact measured tab rect -> switches tab & focuses Main!
-	tab2 := layout.tabs[1]
-	m, _ = sendMouse(m, (tab2.x0+tab2.x1)/2, 0, tea.MouseButtonLeft, tea.MouseActionPress)
-	if m.activeTab != TabWaterfall || m.focus != FocusMain {
-		t.Fatalf("clicking Tab 2 failed: tab=%v focus=%v", m.activeTab, m.focus)
-	}
-
-	// 2. Hover-aware wheel over Explorer while focus is still FocusMain -> scrolls Explorer by 3 items!
-	m, _ = sendMouse(m, layout.explorer.x0+4, layout.explorer.y0+4, tea.MouseButtonWheelDown, tea.MouseActionPress)
-	if m.explorerCursor != 3 {
-		t.Fatalf("hover wheel down over Explorer should jump 3 items (0->3), got %d", m.explorerCursor)
-	}
-	if m.focus != FocusMain {
-		t.Fatalf("hover wheel must not hijack keyboard focus, got %v", m.focus)
-	}
-
-	// 3. Left-click Explorer item 1 (kiro-nil) -> focuses Explorer, selects row 1, loads IMMEDIATELY (0ms)!
-	m.explorerScroll = 0
-	item1Y := layout.explorer.y0 + explorerHeaderLines + 1*explorerItemHeight
-	m, cmd := sendMouse(m, layout.explorer.x0+4, item1Y, tea.MouseButtonLeft, tea.MouseActionPress)
-	if m.focus != FocusExplorer || m.explorerCursor != 1 {
-		t.Fatalf("clicking Explorer row 1 failed: focus=%v cursor=%d", m.focus, m.explorerCursor)
-	}
+	// 1. Left-click row 0 in ViewIndex -> opens codex-1790 in ViewDetail immediately (0ms)!
+	geomIdx := m.computeIndexLayout()
+	m, cmd := sendMouse(m, 30, geomIdx.tableStartY, tea.MouseButtonLeft, tea.MouseActionPress)
 	if cmd == nil {
-		t.Fatalf("clicking unloaded Explorer row must return immediate LoadSession cmd")
+		t.Fatalf("left-clicking row in ViewIndex must dispatch immediate LoadSession cmd")
 	}
-	// Verify it's immediate (returns sessionLoadedMsg directly, NOT loadDebounceMsg!).
 	msg := cmd()
 	if _, ok := msg.(sessionLoadedMsg); !ok {
-		t.Fatalf("clicking Explorer row must load immediately (0ms), got %T", msg)
+		t.Fatalf("clicking ViewIndex row must load immediately (0ms), got %T", msg)
 	}
 	next, _ := m.Update(msg)
 	m = next.(Model)
-	if m.currentSession == nil || m.currentSession.ID != "kiro-nil" {
-		t.Fatalf("expected kiro-nil loaded after click, got %#v", m.currentSession)
+	if m.viewMode != ViewDetail || m.currentSession == nil || m.currentSession.ID != "codex-1790" {
+		t.Fatalf("expected ViewDetail on codex-1790 after row click, got mode=%v sess=%v", m.viewMode, m.currentSession)
 	}
 
-	// Switch back to codex-1790 by clicking row 0.
-	item0Y := layout.explorer.y0 + explorerHeaderLines
-	m, cmd = sendMouse(m, layout.explorer.x0+4, item0Y, tea.MouseButtonLeft, tea.MouseActionPress)
-	m = applyCmd(t, m, cmd)
+	// 2. Click Top Bar Tab 2 (Timeline) -> switches tab!
+	layout := m.computeLayout()
+	tab2 := layout.tabs[1]
+	m, _ = sendMouse(m, (tab2.x0+tab2.x1)/2, 0, tea.MouseButtonLeft, tea.MouseActionPress)
+	if m.activeTab != TabWaterfall {
+		t.Fatalf("clicking Tab 2 failed: tab=%v", m.activeTab)
+	}
 
-	// 4. Click Waterfall span row -> first click selects, second click opens Inspector!
+	// 3. Click Waterfall span row -> first click selects, second click opens Inspector!
 	layout = m.computeLayout()
-	// Row 0 is ClockDomain header, Row 1 is sp-r1, Row 2 is sp-tool-1.
 	span2Y := layout.main.y0 + waterfallHeaderLines + 2
 	m, _ = sendMouse(m, layout.main.x0+6, span2Y, tea.MouseButtonLeft, tea.MouseActionPress)
-	if m.focus != FocusMain || m.selectedSpanID != "sp-tool-1" || m.inspectorOpen {
-		t.Fatalf("first click on Waterfall span should select sp-tool-1 without opening Inspector: focus=%v span=%q open=%v",
-			m.focus, m.selectedSpanID, m.inspectorOpen)
+	if m.selectedSpanID != "sp-tool-1" || m.inspectorOpen {
+		t.Fatalf("first click on Waterfall span should select sp-tool-1 without opening Inspector: span=%q open=%v", m.selectedSpanID, m.inspectorOpen)
 	}
 	m, _ = sendMouse(m, layout.main.x0+6, span2Y, tea.MouseButtonLeft, tea.MouseActionPress)
 	if !m.inspectorOpen || m.inspectorSpanID != "sp-tool-1" {
-		t.Fatalf("second click on already-selected Waterfall span should open Inspector on sp-tool-1, got open=%v span=%q",
-			m.inspectorOpen, m.inspectorSpanID)
+		t.Fatalf("second click should open Inspector on sp-tool-1, got open=%v span=%q", m.inspectorOpen, m.inspectorSpanID)
 	}
 
-	// 5. Hover-aware wheel over Inspector while focus is Main -> scrolls Inspector by 3 lines!
-	// Use a 26-row viewport so Inspector content exceeds viewport height and can scroll cleanly.
-	nm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 26})
+	// 4. Hover-aware wheel over Inspector while focus is Main -> scrolls Inspector!
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
 	m = nm.(Model)
 	m.focus = FocusMain
 	layout = m.computeLayout()
 	m, _ = sendMouse(m, layout.inspector.x0+5, layout.inspector.y0+5, tea.MouseButtonWheelDown, tea.MouseActionPress)
 	if m.inspectorScroll != mouseWheelStep {
-		t.Fatalf("hover wheel down over Inspector should scroll Inspector by %d even when focus is Main, got %d", mouseWheelStep, m.inspectorScroll)
+		t.Fatalf("hover wheel down over Inspector should scroll by %d, got %d", mouseWheelStep, m.inspectorScroll)
 	}
 	nm, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	m = nm.(Model)
+	m, _ = sendKey(t, m, "esc") // close Inspector
 
-	// 6. Click Inspector -> focuses Inspector; close and test ECG bar click!
-	m, _ = sendMouse(m, layout.inspector.x0+5, layout.inspector.y0+5, tea.MouseButtonLeft, tea.MouseActionPress)
-	if m.focus != FocusInspector {
-		t.Fatalf("clicking Inspector should focus Inspector, got %v", m.focus)
-	}
-	m, _ = sendKey(t, m, "esc")
-
-	// Click Tab 1 (ECG) and click Round 3 column!
+	// 5. Click Tab 1 (Overview) and click Round 3 column on the Braille ECG!
 	layout = m.computeLayout()
 	tab1 := layout.tabs[0]
 	m, _ = sendMouse(m, (tab1.x0+tab1.x1)/2, 0, tea.MouseButtonLeft, tea.MouseActionPress)
 	layout = m.computeLayout()
-	geom := m.computeECGPlotGeom(m.currentSession, paneContentWidth(layout.main.width()), layout.bodyH)
-	clickRound2X := layout.main.x0 + panePadH(layout.main.width()) + geom.yAxisW + 2*geom.colW
-	clickChartY := layout.main.y0 + geom.chartStartY
-	m, _ = sendMouse(m, clickRound2X, clickChartY, tea.MouseButtonLeft, tea.MouseActionPress)
+	ecgGeom := m.computeECGPlotGeom(m.currentSession, paneContentWidth(layout.main.width()), layout.bodyH)
+	clickX := layout.main.x0 + panePadH(layout.main.width()) + ecgGeom.yAxisW + ecgGeom.roundCellCol(2)
+	clickY := layout.main.y0 + ecgGeom.chartStartY
+	m, _ = sendMouse(m, clickX, clickY, tea.MouseButtonLeft, tea.MouseActionPress)
 	if m.ecgSelectedRoundIdx != 2 {
-		t.Fatalf("clicking ECG round 3 bar expected ecgSelectedRoundIdx=2, got %d", m.ecgSelectedRoundIdx)
+		t.Fatalf("clicking Braille ECG round 3 column expected ecgSelectedRoundIdx=2, got %d", m.ecgSelectedRoundIdx)
+	}
+
+	// 6. Click "← 会话" back button in Top Bar -> pops back to ViewIndex!
+	layout = m.computeLayout()
+	m, _ = sendMouse(m, (layout.backRect.x0+layout.backRect.x1)/2, 0, tea.MouseButtonLeft, tea.MouseActionPress)
+	if m.viewMode != ViewIndex {
+		t.Fatalf("clicking '← 会话' should return to ViewIndex, got %v", m.viewMode)
 	}
 }
 
-func TestAuditFullScrollingUnblocked(t *testing.T) {
-	fb := newFakeBackend()
-	// Use compact 80x24 viewport so Findings, Assassins, and Rule Coverage definitely exceed screen height!
-	m := bootTestModel(t, fb, 80, 24)
-	m, _ = sendKey(t, m, "3")
-
-	initialPlain := ansi.Strip(m.View())
-	if !strings.Contains(initialPlain, "诊断发现") || !strings.Contains(initialPlain, "compaction_thrashing") {
-		t.Fatalf("Audit initial view should show Findings:\n%s", initialPlain)
+func TestBrailleECG189RoundsSmoothCurveAndScaleToggle(t *testing.T) {
+	const totalRounds = 189
+	rounds := make([]ir.TraceRound, totalRounds)
+	spans := make([]ir.TraceSpan, 0, totalRounds)
+	for i := 0; i < totalRounds; i++ {
+		var occ int64
+		switch {
+		case i < 60:
+			occ = 80_000 + int64(i)*7_500
+		case i == 60:
+			occ = 140_000
+		default:
+			occ = 140_000 + int64(i-60)*3_000
+		}
+		if i == 175 {
+			occ = 525_000
+		}
+		cacheRead := occ * 72 / 100
+		fresh := occ - cacheRead
+		hit := 0.72
+		if i == 120 {
+			cacheRead = occ * 15 / 100
+			fresh = occ - cacheRead
+			hit = 0.15
+		}
+		spID := fmt.Sprintf("r-%d", i+1)
+		r := ir.TraceRound{
+			RoundIndex:               i,
+			ClockDomainID:            "root",
+			SpanID:                   spID,
+			Model:                    "claude-opus-4",
+			StartOffsetMs:            ir.Int64Ptr(int64(i) * 5000),
+			DurationMs:               ir.Int64Ptr(3000),
+			Usage:                    ir.TokenLanes{Basis: ir.UsageProviderExact, FreshInputTokens: ir.Int64Ptr(fresh), CacheReadTokens: ir.Int64Ptr(cacheRead), OutputTokens: ir.Int64Ptr(800)},
+			ContextOccupancyTokens:   ir.Int64Ptr(occ),
+			ContextOccupancyBasis:    ir.OccupancyProviderMeasured,
+			ContextWindowLimitTokens: ir.Int64Ptr(1_000_000),
+			CacheHitRate:             ir.Float64Ptr(hit),
+		}
+		if i == 60 {
+			r.CompactionMarkerID = "cmp-60"
+		}
+		if i == 120 {
+			r.CacheBreakMarkerID = "brk-120"
+		}
+		rounds[i] = r
+		spans = append(spans, ir.TraceSpan{
+			SpanID: spID, ClockDomainID: "root", Kind: ir.SpanModelRound, Label: fmt.Sprintf("Round %d", i+1),
+			RoundIndex: ir.IntPtr(i), StartOffsetMs: ir.Int64Ptr(int64(i) * 5000), EndOffsetMs: ir.Int64Ptr(int64(i)*5000 + 3000), DurationMs: ir.Int64Ptr(3000),
+			Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true,
+		})
 	}
 
-	// Press 'j' repeatedly: navigates through all 3 findings AND smoothly continues scrolling down
-	// through Top Tool Outputs and all the way to Rule Coverage!
-	sawAssassins := false
+	sess := &ir.TraceSession{
+		TraceSessionSummary: ir.TraceSessionSummary{
+			ID:              "long-189r",
+			Agent:           ir.AgentClaudeCode,
+			NativeSessionID: "cld-189r",
+			Title:           "189-round 1M-window session",
+			CWD:             "/repo/matrixone",
+			Models:          []string{"claude-opus-4"},
+			WallDurationMs:  ir.Int64Ptr(950_000),
+			RoundCount:      ir.IntPtr(totalRounds),
+			Integrity:       ir.IntegrityConsistent,
+			HeadlineHealth:  ir.HealthWarning,
+		},
+		IRVersion: ir.IRVersion,
+		Rounds:    rounds,
+		Spans:     spans,
+		Compactions: []ir.CompactionMarker{
+			{ID: "cmp-60", RoundIndex: 60, SpanID: "r-61", Source: ir.CompactionNative, Confidence: ir.ConfidenceExact, BeforeTokens: ir.Int64Ptr(522_500), AfterTokens: ir.Int64Ptr(140_000), DropTokens: ir.Int64Ptr(382_500), DropRatio: ir.Float64Ptr(0.732)},
+		},
+		CacheBreaks: []ir.CacheBreakMarker{
+			{ID: "brk-120", RoundIndex: 120, SpanID: "r-121", PrevRoundIndex: 119, PrevCacheReadTokens: 240_000, CurrCacheReadTokens: 40_000, DropTokens: 200_000, DropRatio: 0.833, AttributedCause: ir.CacheBreakIdleTTLGap},
+		},
+		Totals: ir.SessionTotals{
+			PeakContextTokens:   ir.Int64Ptr(525_000),
+			PeakContextBasis:    ir.OccupancyProviderMeasured,
+			OverallCacheHitRate: ir.Float64Ptr(0.72),
+		},
+		Redacted: true,
+	}
+
+	fb := &fakeBackend{
+		sessions: []ir.TraceSessionSummary{sess.TraceSessionSummary},
+		fullByID: map[string]*ir.TraceSession{sess.ID: sess},
+	}
+
+	assertNoRightEdgeOrphans := func(t *testing.T, label string, view string, w int) {
+		t.Helper()
+		for i, rawLine := range strings.Split(view, "\n") {
+			if lipgloss.Width(rawLine) > w || ansi.StringWidth(rawLine) > w {
+				t.Fatalf("%s line %d overflowed width %d: %q", label, i, w, ansi.Strip(rawLine))
+			}
+			plain := strings.TrimRight(ansi.Strip(rawLine), " ")
+			if plain == "" {
+				continue
+			}
+			fields := strings.Fields(plain)
+			if len(fields) > 0 {
+				last := fields[len(fields)-1]
+				if last == "1" || last == "7" || last == "R" {
+					t.Fatalf("%s line %d ended with orphaned clipped token %q:\n%s", label, i, last, plain)
+				}
+			}
+		}
+	}
+
+	for _, sz := range [][2]int{{80, 24}, {100, 30}, {120, 36}, {140, 40}, {200, 50}} {
+		w, h := sz[0], sz[1]
+		m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, w, h)
+		m, _ = sendKey(t, m, "1")
+
+		layout := m.computeLayout()
+		contentW := paneContentWidth(layout.main.width())
+		geom := m.computeECGPlotGeom(sess, contentW, layout.bodyH)
+		if geom.row100 != -1 || geom.row75 != -1 {
+			t.Fatalf("%dx%d adaptive scale (yMax=%d) must not falsely place 100%%/75%% of 1M inside chart", w, h, geom.yMax)
+		}
+
+		view := m.View()
+		plain := ansi.Strip(view)
+		assertNoRightEdgeOrphans(t, fmt.Sprintf("adaptive-%dx%d", w, h), view, w)
+
+		if strings.Contains(plain, "▒▒▒") {
+			t.Fatalf("%dx%d Braille ECG must have ZERO chunky '▒▒▒' staircase blocks:\n%s", w, h, plain)
+		}
+		if !strings.Contains(plain, "R1–R189") {
+			t.Fatalf("%dx%d adaptive Braille ECG clipped or omitted R1–R189:\n%s", w, h, plain)
+		}
+		if !strings.Contains(plain, "上限 1.00M") {
+			t.Fatalf("%dx%d adaptive Braille ECG missing '上限 1.00M':\n%s", w, h, plain)
+		}
+
+		// Verify genuine Unicode Braille runes span >70% of chart rows vertically.
+		allLines := strings.Split(plain, "\n")
+		filledChartRows := 0
+		for r := geom.chartStartY; r < geom.chartEndY; r++ {
+			rowY := layout.main.y0 + r
+			if rowY >= 0 && rowY < len(allLines) && containsBrailleInk(allLines[rowY]) {
+				filledChartRows++
+			}
+		}
+		util := float64(filledChartRows) / float64(geom.chartRows)
+		if util <= 0.70 {
+			t.Fatalf("%dx%d adaptive Braille ECG vertical utilization = %.2f (%d/%d), want > 0.70:\n%s",
+				w, h, util, filledChartRows, geom.chartRows, plain)
+		}
+
+		// Verify BOTH compaction ↓ and cache-break × pins survived whole-session resampling!
+		pinLineY := layout.main.y0 + geom.pinRowY
+		if pinLineY < len(allLines) {
+			pinLine := allLines[pinLineY]
+			if !strings.Contains(pinLine, "↓") || !strings.Contains(pinLine, "×") {
+				t.Fatalf("%dx%d Braille pin row lost ↓ or × marker: %q", w, h, pinLine)
+			}
+		}
+
+		// Press 's' -> switches to window limit scale (1.00M) with unclipped 100% and 75% and R1–R189!
+		m, _ = sendKey(t, m, "s")
+		if !m.ecgScaleWindow {
+			t.Fatalf("%dx%d expected ecgScaleWindow=true after 's'", w, h)
+		}
+		winView := m.View()
+		winPlain := ansi.Strip(winView)
+		assertNoRightEdgeOrphans(t, fmt.Sprintf("window-%dx%d", w, h), winView, w)
+		if !strings.Contains(winPlain, "100%") || !strings.Contains(winPlain, "75%") || !strings.Contains(winPlain, "R1–R189") {
+			t.Fatalf("%dx%d window-scale Braille ECG missing unclipped 100%%/75%%/R1–R189:\n%s", w, h, winPlain)
+		}
+	}
+}
+
+func TestTab1HumanStoryAndTopTouchedFiles(t *testing.T) {
+	const (
+		hourMs = int64(3_600_000)
+		minMs  = int64(60_000)
+	)
+	wall52h := 52 * hourMs
+	turn2Base := 50 * hourMs
+
+	richSess := &ir.TraceSession{
+		TraceSessionSummary: ir.TraceSessionSummary{
+			ID:             "active-48m",
+			Agent:          ir.AgentCodex,
+			Title:          "Multi-day 52h session with 48m active work",
+			CWD:            "/repo/matrixone",
+			Models:         []string{"gpt-5.4"},
+			WallDurationMs: ir.Int64Ptr(wall52h),
+			RoundCount:     ir.IntPtr(2),
+			Integrity:      ir.IntegrityConsistent,
+			HeadlineHealth: ir.HealthHealthy,
+		},
+		IRVersion: ir.IRVersion,
+		Rounds: []ir.TraceRound{
+			{RoundIndex: 0, ClockDomainID: "root", SpanID: "sp-m1", Model: "gpt-5.4", StartOffsetMs: ir.Int64Ptr(0), DurationMs: ir.Int64Ptr(1680_000), ContextOccupancyTokens: ir.Int64Ptr(120_000), ContextOccupancyBasis: ir.OccupancyProviderMeasured, ContextWindowLimitTokens: ir.Int64Ptr(200_000)},
+		},
+		Spans: []ir.TraceSpan{
+			{SpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanSession, Label: "Session", StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(wall52h), DurationMs: ir.Int64Ptr(wall52h), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-t1", ParentSpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanTurn, Label: "Turn 1", StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(2580_000), DurationMs: ir.Int64Ptr(2580_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-m1", ParentSpanID: "sp-t1", ClockDomainID: "root", Kind: ir.SpanModelRound, Label: "Round 1", StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(1680_000), DurationMs: ir.Int64Ptr(1680_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-thk", ParentSpanID: "sp-m1", ClockDomainID: "root", Kind: ir.SpanThinking, Label: "Thinking", StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(600_000), DurationMs: ir.Int64Ptr(600_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-sh", ParentSpanID: "sp-t1", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "shell: go test", StartOffsetMs: ir.Int64Ptr(1680_000), EndOffsetMs: ir.Int64Ptr(2580_000), DurationMs: ir.Int64Ptr(900_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true, Tool: &ir.ToolSpanDetail{ToolName: "shell", ToolCategory: ir.ToolShell}},
+			{SpanID: "sp-rd-1", ParentSpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "read: config.go", StartOffsetMs: ir.Int64Ptr(turn2Base), EndOffsetMs: ir.Int64Ptr(turn2Base + 120_000), DurationMs: ir.Int64Ptr(120_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true, Tool: &ir.ToolSpanDetail{ToolName: "read", ToolCategory: ir.ToolRead, TargetPath: "pkg/config.go"}},
+			{SpanID: "sp-rd-2", ParentSpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "read: config.go", StartOffsetMs: ir.Int64Ptr(turn2Base + 120_000), EndOffsetMs: ir.Int64Ptr(turn2Base + 240_000), DurationMs: ir.Int64Ptr(120_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true, Tool: &ir.ToolSpanDetail{ToolName: "read", ToolCategory: ir.ToolRead, TargetPath: "pkg/config.go"}},
+			{SpanID: "sp-wr-1", ParentSpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "edit: worker.go", StartOffsetMs: ir.Int64Ptr(turn2Base + 240_000), EndOffsetMs: ir.Int64Ptr(turn2Base + 276_000), DurationMs: ir.Int64Ptr(36_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true, Tool: &ir.ToolSpanDetail{ToolName: "edit", ToolCategory: ir.ToolWriteEdit, TargetPath: "pkg/worker.go"}},
+			{SpanID: "sp-wr-2", ParentSpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "edit: worker.go", StartOffsetMs: ir.Int64Ptr(turn2Base + 276_000), EndOffsetMs: ir.Int64Ptr(turn2Base + 312_000), DurationMs: ir.Int64Ptr(36_000), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true, Tool: &ir.ToolSpanDetail{ToolName: "edit", ToolCategory: ir.ToolWriteEdit, TargetPath: "pkg/worker.go"}},
+		},
+		Redacted: true,
+	}
+
+	noFileSess := makeClaudeCleanSession()
+	noFileSess.WallDurationMs = ir.Int64Ptr(10 * minMs)
+	noFileSess.Spans[0].EndOffsetMs = ir.Int64Ptr(8 * minMs)
+	noFileSess.Spans[0].DurationMs = ir.Int64Ptr(8 * minMs)
+	unmeasuredSess := makeKiroNilSession()
+
+	fb := &fakeBackend{
+		sessions: []ir.TraceSessionSummary{
+			richSess.TraceSessionSummary,
+			noFileSess.TraceSessionSummary,
+			unmeasuredSess.TraceSessionSummary,
+		},
+		fullByID: map[string]*ir.TraceSession{
+			richSess.ID:       richSess,
+			noFileSess.ID:     noFileSess,
+			unmeasuredSess.ID: unmeasuredSess,
+		},
+	}
+
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 38)
+	richPlain := ansi.Strip(m.View())
+	for _, want := range []string{
+		"Multi-day 52h session with 48m active work",
+		"✓ 正常",
+		"活跃 48m12s (跨度 52h)",
+		"━━━",
+		"模型 58%",
+		"Shell 31%",
+		"读搜 8%",
+		"编辑 2%",
+		"改: worker.go×2",
+		"读: config.go×2",
+	} {
+		if !strings.Contains(richPlain, want) {
+			t.Fatalf("Tab 1 Human Story missing %q:\n%s", want, richPlain)
+		}
+	}
+
+	// Session with NO file tools must cleanly omit the "改:" / "读:" line.
+	m, _ = sendKey(t, m, "esc")
+	m.explorerCursor = 1
+	m, cmd := sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+	noFilePlain := ansi.Strip(m.View())
+	if strings.Contains(noFilePlain, "改:") || strings.Contains(noFilePlain, "读:") {
+		t.Fatalf("session with no file tools must cleanly omit Top Touched Files line:\n%s", noFilePlain)
+	}
+	if !strings.Contains(noFilePlain, "耗时 10m00s") {
+		t.Fatalf("focused session expected normal '耗时 10m00s' in KPI strip:\n%s", noFilePlain)
+	}
+
+	// Unmeasured session (Kiro) shows honest count fallback with ZERO NaN / 0.0%.
+	m, _ = sendKey(t, m, "esc")
+	m.explorerCursor = 2
+	m, cmd = sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+	unmPlain := ansi.Strip(m.View())
+	if strings.Contains(unmPlain, "NaN") || strings.Contains(unmPlain, "0.0%") {
+		t.Fatalf("unmeasured session must never render NaN or 0.0%%:\n%s", unmPlain)
+	}
+	if !strings.Contains(unmPlain, "耗时未测") || !strings.Contains(unmPlain, "模型 2") || !strings.Contains(unmPlain, "读搜 1") {
+		t.Fatalf("unmeasured session missing honest count fallback:\n%s", unmPlain)
+	}
+	_ = minMs
+}
+
+func TestTab3PprofHotspotsMetricToggleJumpAndFullScroll(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
+
+	// Switch to Tab 3 (热点).
+	m, _ = sendKey(t, m, "3")
+	if m.hotspotMetric != HotspotTime {
+		t.Fatalf("expected default hotspotMetric=HotspotTime, got %v", m.hotspotMetric)
+	}
+	timePlain := ansi.Strip(m.View())
+	for _, want := range []string{
+		"热点排行", "按耗时 (Time)", "独占(flat)", "占比", "累计", "含子(cum)", "次数", "调用帧",
+		"go test", "gpt-5.4", "approval",
+		"诊断发现 (3)", "压缩抖动 (compaction_thrashing)",
+	} {
+		if !strings.Contains(timePlain, want) {
+			t.Fatalf("Tab 3 Hotspots (Time) missing %q:\n%s", want, timePlain)
+		}
+	}
+
+	// Verify delegation to internal/hotspot.Build strips shell `cd /tmp/... &&` preamble cleanly!
+	cdSess := makeCodex1790Session(true)
+	cdSess.Spans = append(cdSess.Spans, ir.TraceSpan{
+		SpanID: "sp-cd-py", ClockDomainID: "root", Kind: ir.SpanToolCall,
+		Label: "shell: cd /tmp/robll-mo && python3 analyze.py", DurationMs: ir.Int64Ptr(9000),
+		Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true,
+		Tool: &ir.ToolSpanDetail{
+			ToolName: "shell", ToolCategory: ir.ToolShell,
+			CommandSignature: "cd /tmp/robll-mo && python3 analyze.py --strict",
+			OutputBytes:      ir.Int64Ptr(300000),
+		},
+	})
+	cdProf := buildHotspotProfile(cdSess, HotspotBytes, 12)
+	if !cdProf.measured || len(cdProf.rows) == 0 || cdProf.rows[0].frameLabel != "python3" {
+		t.Fatalf("expected delegated hotspot.Build to strip 'cd /tmp/... &&' to 'python3', got %+v", cdProf.rows)
+	}
+	for _, r := range cdProf.rows {
+		if strings.Contains(r.frameLabel, "cd /tmp") {
+			t.Fatalf("hotspot row leaked raw cd preamble: %+v", r)
+		}
+	}
+
+	// Verify partial-coverage rule with empty MissingGaps omits dangling trailing " · ".
+	partialLines := m.renderRuleCoverageSection([]ir.RuleEvaluationStatus{
+		{RuleID: ir.RuleLargeToolOutputAssassin, Status: ir.RuleStatusPartialCoverage, FindingCount: 0},
+	}, 90)
+	partialJoined := strings.TrimRight(ansi.Strip(strings.Join(partialLines, "\n")), " ")
+	if strings.HasSuffix(partialJoined, "·") {
+		t.Fatalf("RuleStatusPartialCoverage with empty MissingGaps must not leave trailing '·':\n%s", partialJoined)
+	}
+
+	// Press 'm' -> switches to Output Bytes hotspots!
+	m, _ = sendKey(t, m, "m")
+	if m.hotspotMetric != HotspotBytes {
+		t.Fatalf("expected hotspotMetric=HotspotBytes after 'm', got %v", m.hotspotMetric)
+	}
+	bytesPlain := ansi.Strip(m.View())
+	for _, want := range []string{"按输出体积 (Bytes)", "160.0 KiB", "48.0 KiB", "go test", "lockservice/lock_table.go"} {
+		if !strings.Contains(bytesPlain, want) {
+			t.Fatalf("Tab 3 Hotspots (Bytes) missing %q:\n%s", want, bytesPlain)
+		}
+	}
+
+	// Press Enter on top Bytes hotspot (sh:go test ./pkg/lockservice) -> jumps straight to Tab 2 Timeline + opens Inspector on sp-tool-1!
+	m, _ = sendKey(t, m, "enter")
+	if m.activeTab != TabWaterfall || !m.inspectorOpen || m.inspectorSpanID != "sp-tool-1" {
+		t.Fatalf("Hotspot Enter jump failed: tab=%v open=%v span=%q", m.activeTab, m.inspectorOpen, m.inspectorSpanID)
+	}
+
+	// Close Inspector, return to Tab 3 on compact 80x24 viewport and verify full scrolling reaches Findings + Rule Coverage!
+	m, _ = sendKey(t, m, "esc")
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = nm.(Model)
+	m, _ = sendKey(t, m, "3")
+
+	sawFindings := false
 	sawRuleCoverage := false
 	sawRetryStorm := false
-	for step := 0; step < 40; step++ {
+	for step := 0; step < 50; step++ {
 		m, _ = sendKey(t, m, "j")
 		plain := ansi.Strip(m.View())
-		if strings.Contains(plain, "大输出排行") {
-			sawAssassins = true
+		if strings.Contains(plain, "compaction_thrashing") {
+			sawFindings = true
 		}
 		if strings.Contains(plain, "规则覆盖") {
 			sawRuleCoverage = true
@@ -1084,189 +1632,86 @@ func TestAuditFullScrollingUnblocked(t *testing.T) {
 			sawRetryStorm = true
 		}
 	}
-	if !sawAssassins || !sawRuleCoverage || !sawRetryStorm {
-		t.Fatalf("Audit j scrolling must reach Assassins (%v), Rule Coverage (%v), and bottom rule retry_storm (%v)",
-			sawAssassins, sawRuleCoverage, sawRetryStorm)
+	if !sawFindings || !sawRuleCoverage || !sawRetryStorm {
+		t.Fatalf("Tab 3 'j' scrolling must reach Findings (%v), Rule Coverage (%v), and retry_storm (%v)",
+			sawFindings, sawRuleCoverage, sawRetryStorm)
 	}
 
-	// 'g' jumps back to top; 'G' jumps straight to bottom!
+	// 'g' jumps back to top; 'G' jumps to bottom; 'b' / 'Space' page cleanly.
 	m, _ = sendKey(t, m, "g")
 	if m.auditScroll != 0 || m.auditCursor != 0 {
-		t.Fatalf("Audit 'g' expected scroll=0 cursor=0, got scroll=%d cursor=%d", m.auditScroll, m.auditCursor)
+		t.Fatalf("Tab 3 'g' expected scroll=0 cursor=0, got scroll=%d cursor=%d", m.auditScroll, m.auditCursor)
 	}
 	m, _ = sendKey(t, m, "G")
-	if !strings.Contains(ansi.Strip(m.View()), "retry_storm") {
-		t.Fatalf("Audit 'G' should reach bottom Rule Coverage Matrix:\n%s", ansi.Strip(m.View()))
-	}
-
-	// 'b' / 'Space' page up and down smoothly.
 	bottomScroll := m.auditScroll
+	if !strings.Contains(ansi.Strip(m.View()), "retry_storm") {
+		t.Fatalf("Tab 3 'G' should reach bottom Rule Coverage")
+	}
 	m, _ = sendKey(t, m, "b")
 	if m.auditScroll >= bottomScroll {
-		t.Fatalf("Audit 'b' should page up from %d, got %d", bottomScroll, m.auditScroll)
+		t.Fatalf("Tab 3 'b' should page up from %d, got %d", bottomScroll, m.auditScroll)
 	}
 	midScroll := m.auditScroll
 	m, _ = sendKey(t, m, " ")
 	if m.auditScroll <= midScroll {
-		t.Fatalf("Audit Space should page down from %d, got %d", midScroll, m.auditScroll)
+		t.Fatalf("Tab 3 Space should page down from %d, got %d", midScroll, m.auditScroll)
 	}
 }
 
-func TestKeyboardFlowLayeredEscHorizontalAndInspectorStepping(t *testing.T) {
-	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
+func TestHandoffExporterShortcutAndFallback(t *testing.T) {
+	// 1. Backend implementing HandoffExporter: 'x' copies redacted brief & shows clean toast!
+	hb := &fakeHandoffBackend{fakeBackend: newFakeBackend(), handoffLines: 19}
+	m := bootDetailModel(t, hb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
-	// Start in FocusExplorer -> 'l' moves to FocusMain!
-	if m.focus != FocusExplorer {
-		t.Fatalf("expected initial FocusExplorer, got %v", m.focus)
-	}
-	m, _ = sendKey(t, m, "l")
-	if m.focus != FocusMain {
-		t.Fatalf("expected 'l' from Explorer to move to FocusMain, got %v", m.focus)
-	}
+	m, cmd := sendKey(t, m, "x")
+	m = applyCmd(t, m, cmd)
 
-	// In ECG round 0, 'h' smoothly returns to FocusExplorer!
-	m, _ = sendKey(t, m, "h")
-	if m.focus != FocusExplorer {
-		t.Fatalf("expected 'h' at ECG round 0 to return to FocusExplorer, got %v", m.focus)
+	hb.mu.Lock()
+	calls := len(hb.handoffCalls)
+	firstCall := hb.handoffCalls[0]
+	hb.mu.Unlock()
+	if calls != 1 || firstCall.sessionID != "codex-1790" || !firstCall.opts.Redact || firstCall.lang != LangZH {
+		t.Fatalf("unexpected CopyHandoff call: count=%d first=%+v", calls, firstCall)
 	}
-
-	// Shift+Tab cycles backward cleanly!
-	m, _ = sendKey(t, m, "tab")
-	if m.focus != FocusMain {
-		t.Fatalf("expected Tab Explorer->Main, got %v", m.focus)
-	}
-	m, _ = sendKey(t, m, "shift+tab")
-	if m.focus != FocusExplorer {
-		t.Fatalf("expected Shift+Tab Main->Explorer, got %v", m.focus)
+	if !strings.Contains(ansi.Strip(m.View()), "已复制脱敏交接简报到剪贴板 (19 行)") {
+		t.Fatalf("expected Handoff toast in View:\n%s", ansi.Strip(m.View()))
 	}
 
-	// Layered Esc from FocusMain returns to FocusExplorer!
-	m, _ = sendKey(t, m, "1")
-	if m.focus != FocusMain {
-		t.Fatalf("expected Tab 1 to focus Main")
-	}
-	m, _ = sendKey(t, m, "esc")
-	if m.focus != FocusExplorer {
-		t.Fatalf("expected Esc from FocusMain to return to FocusExplorer, got %v", m.focus)
-	}
-
-	// Seamless Inspector stepping on Waterfall with n/p and ]/[ without closing Inspector!
-	m, _ = sendKey(t, m, "2")
-	m, _ = sendKey(t, m, "i")
-	if !m.inspectorOpen || m.focus != FocusInspector {
-		t.Fatalf("expected Inspector open & focused")
-	}
-	firstSpan := m.inspectorSpanID
-	m, _ = sendKey(t, m, "n")
-	if !m.inspectorOpen || m.inspectorSpanID == firstSpan {
-		t.Fatalf("expected 'n' to step to next span while keeping Inspector open: open=%v first=%q cur=%q",
-			m.inspectorOpen, firstSpan, m.inspectorSpanID)
-	}
-	secondSpan := m.inspectorSpanID
-	m, _ = sendKey(t, m, "]")
-	if !m.inspectorOpen || m.inspectorSpanID == secondSpan {
-		t.Fatalf("expected ']' while Inspector focused to step forward without closing")
-	}
-	m, _ = sendKey(t, m, "[")
-	if !m.inspectorOpen || m.inspectorSpanID != secondSpan {
-		t.Fatalf("expected '[' while Inspector focused to step backward to %q, got %q", secondSpan, m.inspectorSpanID)
-	}
-	m, _ = sendKey(t, m, "p")
-	if !m.inspectorOpen || m.inspectorSpanID != firstSpan {
-		t.Fatalf("expected 'p' to step back to %q, got %q", firstSpan, m.inspectorSpanID)
+	// Toggle redact OFF -> 'x' passes Redact=false and marks unredacted in toast.
+	m, cmd = sendKey(t, m, "r")
+	m = applyCmd(t, m, cmd)
+	m, cmd = sendKey(t, m, "x")
+	m = applyCmd(t, m, cmd)
+	hb.mu.Lock()
+	secondCall := hb.handoffCalls[1]
+	hb.mu.Unlock()
+	if secondCall.opts.Redact {
+		t.Fatalf("expected CopyHandoff with Redact=false after toggling 'r'")
 	}
 
-	// Seamless Inspector stepping on ECG rounds with n/p!
-	m, _ = sendKey(t, m, "esc")
-	m, _ = sendKey(t, m, "1")
-	m.ecgSelectedRoundIdx = 0
-	m, _ = sendKey(t, m, "i")
-	m, _ = sendKey(t, m, "n")
-	if !m.inspectorOpen || m.ecgSelectedRoundIdx != 1 {
-		t.Fatalf("expected 'n' in ECG Inspector to step to round 1, got open=%v round=%d", m.inspectorOpen, m.ecgSelectedRoundIdx)
+	// 2. Plain Backend WITHOUT HandoffExporter: 'x' shows clear hint toast and never crashes!
+	plainFB := newFakeBackend()
+	m2 := bootDetailModel(t, plainFB, Options{Redact: true, Lang: LangEN}, 140, 40)
+	m2, cmd2 := sendKey(t, m2, "x")
+	if cmd2 != nil {
+		t.Fatalf("plain backend without HandoffExporter should not return async cmd")
 	}
-	m, _ = sendKey(t, m, "p")
-	if !m.inspectorOpen || m.ecgSelectedRoundIdx != 0 {
-		t.Fatalf("expected 'p' in ECG Inspector to step back to round 0, got open=%v round=%d", m.inspectorOpen, m.ecgSelectedRoundIdx)
+	if !strings.Contains(ansi.Strip(m2.View()), "Clipboard Handoff export not enabled") {
+		t.Fatalf("expected clear fallback hint toast:\n%s", ansi.Strip(m2.View()))
 	}
 }
 
-func TestNavigationSearchAndAgentFilter(t *testing.T) {
+func TestAuditFindingJumpInspectorLazyPayloadAndRedactToggle(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
-	if m.currentSession == nil || m.currentSession.ID != "codex-1790" {
-		t.Fatalf("expected auto-loaded codex-1790 session, got %#v", m.currentSession)
-	}
-
-	// Step ECG rounds via h/l.
-	m, _ = sendKey(t, m, "1")
-	m, _ = sendKey(t, m, "l")
-	m, _ = sendKey(t, m, "l")
-	if m.ecgSelectedRoundIdx != 2 {
-		t.Fatalf("ecgSelectedRoundIdx = %d, want 2", m.ecgSelectedRoundIdx)
-	}
-	m, _ = sendKey(t, m, "h")
-	if m.ecgSelectedRoundIdx != 1 {
-		t.Fatalf("ecgSelectedRoundIdx after h = %d, want 1", m.ecgSelectedRoundIdx)
-	}
-
-	// Collapse and restore explorer via '['.
-	m, _ = sendKey(t, m, "[")
-	if !m.explorerCollapsed {
-		t.Fatalf("expected explorerCollapsed=true after '['")
-	}
-	m, _ = sendKey(t, m, "[")
-	if m.explorerCollapsed {
-		t.Fatalf("expected explorerCollapsed=false after second '['")
-	}
-
-	// Fuzzy search '/' -> type "kiro" -> Enter -> Esc clears.
-	m, _ = sendKey(t, m, "/")
-	for _, ch := range "kiro" {
-		m, _ = sendKey(t, m, string(ch))
-	}
-	if len(m.filtered) != 1 || m.filtered[0].ID != "kiro-nil" {
-		t.Fatalf("expected fuzzy search 'kiro' to filter to kiro-nil, got %+v", m.filtered)
-	}
-	m, cmd := sendKey(t, m, "enter")
-	m = applyCmd(t, m, cmd)
-	if m.currentSession == nil || m.currentSession.ID != "kiro-nil" {
-		t.Fatalf("expected kiro-nil loaded after search enter, got %+v", m.currentSession)
-	}
-	m, cmd = sendKey(t, m, "esc")
-	m = applyCmd(t, m, cmd)
-	if len(m.filtered) != 4 {
-		t.Fatalf("expected Esc to clear search filter back to 4 sessions, got %d", len(m.filtered))
-	}
-
-	// Cycle agent filter 'a' -> Codex only.
-	m, cmd = sendKey(t, m, "a")
-	m = applyCmd(t, m, cmd)
-	if m.agentFilter != ir.AgentCodex || len(m.filtered) != 1 || m.filtered[0].Agent != ir.AgentCodex {
-		t.Fatalf("expected agent filter Codex with 1 session, got filter=%s count=%d", m.agentFilter, len(m.filtered))
-	}
-}
-
-func TestAuditJumpInspectorLazyPayloadAndRedactToggle(t *testing.T) {
-	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
-
-	// Switch to Tab 3 (Audit) -> highest severity finding (compaction_thrashing) must be first.
+	// Switch to Tab 3 (Hotspots & Audit), move cursor onto first Finding (after hotspot rows), press Enter!
 	m, _ = sendKey(t, m, "3")
-	auditPlain := ansi.Strip(m.View())
-	if !strings.Contains(auditPlain, "压缩抖动 (compaction_thrashing)") {
-		t.Fatalf("Audit view should render localized + canonical compaction_thrashing in parens:\n%s", auditPlain)
-	}
-	if !strings.Contains(auditPlain, "160.0 KiB") {
-		t.Fatalf("Audit view should render Top-10 tool output assassin 160.0 KiB")
-	}
-
-	// Press Enter on top finding -> jumps to Waterfall + opens Inspector on offending span sp-tool-1.
+	doc := m.buildAuditDoc(m.currentSession, m.mainContentWidth())
+	m.auditCursor = doc.hotspotCount // first DiagnosticFinding (compaction_thrashing)
 	m, _ = sendKey(t, m, "enter")
 	if m.activeTab != TabWaterfall || !m.inspectorOpen || m.inspectorSpanID != "sp-tool-1" {
-		t.Fatalf("Audit Enter jump failed: tab=%v inspectorOpen=%v spanID=%q", m.activeTab, m.inspectorOpen, m.inspectorSpanID)
+		t.Fatalf("Finding Enter jump failed: tab=%v open=%v span=%q", m.activeTab, m.inspectorOpen, m.inspectorSpanID)
 	}
 
 	inspPlain := ansi.Strip(m.View())
@@ -1298,46 +1743,58 @@ func TestAuditJumpInspectorLazyPayloadAndRedactToggle(t *testing.T) {
 		t.Fatalf("expected redact=false after 'r'")
 	}
 	unredactedPlain := ansi.Strip(m.View())
-	if !strings.Contains(unredactedPlain, "未脱敏") {
-		t.Fatalf("expected 未脱敏 status after toggling r")
-	}
-	if !strings.Contains(unredactedPlain, "sk-proj-UNREDACTED-LOCAL-TEST") {
-		t.Fatalf("expected unredacted content after toggling redact OFF")
+	if !strings.Contains(unredactedPlain, "未脱敏") || !strings.Contains(unredactedPlain, "sk-proj-UNREDACTED-LOCAL-TEST") {
+		t.Fatalf("expected unredacted content after toggling redact OFF:\n%s", unredactedPlain)
 	}
 
-	// Esc closes Inspector cleanly.
+	// Seamless n/p stepping inside Inspector without closing it!
+	firstSpan := m.inspectorSpanID
+	m, _ = sendKey(t, m, "n")
+	if !m.inspectorOpen || m.inspectorSpanID == firstSpan {
+		t.Fatalf("expected 'n' to step Inspector forward without closing")
+	}
+	m, _ = sendKey(t, m, "p")
+	if !m.inspectorOpen || m.inspectorSpanID != firstSpan {
+		t.Fatalf("expected 'p' to step Inspector back to %q, got %q", firstSpan, m.inspectorSpanID)
+	}
+
+	// Esc closes Inspector (staying in ViewDetail), second Esc returns to ViewIndex!
 	m, _ = sendKey(t, m, "esc")
-	if m.inspectorOpen {
-		t.Fatalf("expected Esc to close Inspector")
+	if m.inspectorOpen || m.viewMode != ViewDetail {
+		t.Fatalf("first Esc should close Inspector while remaining in ViewDetail")
+	}
+	m, _ = sendKey(t, m, "esc")
+	if m.viewMode != ViewIndex {
+		t.Fatalf("second Esc should return to ViewIndex")
 	}
 }
 
-func TestDiffPinAndEpistemicComparability(t *testing.T) {
+func TestDiffPinAndBrailleSparklinesEpistemicComparability(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
+	m := bootIndexModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
-	// Press c to pin codex-1790 as Baseline [A] -> focuses Explorer automatically.
-	m, _ = sendKey(t, m, "c")
-	if m.pinnedSessionA == nil || m.pinnedSessionA.ID != "codex-1790" {
-		t.Fatalf("expected codex-1790 pinned as Baseline A")
-	}
-	if m.focus != FocusExplorer {
-		t.Fatalf("expected pinning A to focus Explorer for picking B")
-	}
-
-	// Move j to kiro-nil, load via debounce (or Enter), and press 4 to open Diff view.
-	m, cmd := sendKey(t, m, "j")
+	// Pin A (codex-1790), move to B (kiro-nil), press 'c' -> full-screen Tab 4 Diff!
+	m, cmd := sendKey(t, m, "c")
 	m = applyCmd(t, m, cmd)
-	m, _ = sendKey(t, m, "4")
+	m, _ = sendKey(t, m, "j")
+	m, cmd = sendKey(t, m, "c")
+	m = applyCmd(t, m, cmd)
 
 	diffPlain := ansi.Strip(m.View())
-	for _, want := range []string{"(exact)", "(lower_bound)", "(incomparable_gap)", "840.0K", "208.0 KiB", "3x", "78.0%", "pkg/lockservice/lock_table.go", "双侧"} {
+	for _, want := range []string{
+		"(exact)", "(lower_bound)", "(incomparable_gap)",
+		"840.0K", "208.0 KiB", "3x", "78.0%",
+		"pkg/lockservice/lock_table.go", "双侧",
+	} {
 		if !strings.Contains(diffPlain, want) {
 			t.Fatalf("Diff view missing %q:\n%s", want, diffPlain)
 		}
 	}
-	if strings.Contains(diffPlain, "NaN") {
-		t.Fatalf("Diff view must never render NaN")
+	if !containsBrailleInk(diffPlain) {
+		t.Fatalf("Diff view should render high-res Unicode Braille sparklines:\n%s", diffPlain)
+	}
+	if strings.Contains(diffPlain, "▒") || strings.Contains(diffPlain, "NaN") {
+		t.Fatalf("Diff view must not render chunky ▒ blocks or NaN:\n%s", diffPlain)
 	}
 
 	// Toggle align mode with 't' (progress -> round).
@@ -1349,7 +1806,7 @@ func TestDiffPinAndEpistemicComparability(t *testing.T) {
 
 func TestExportHTMLToast(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
 	m, cmd := sendKey(t, m, "e")
 	m = applyCmd(t, m, cmd)
@@ -1357,17 +1814,15 @@ func TestExportHTMLToast(t *testing.T) {
 	if fb.exportCalls != 1 {
 		t.Fatalf("expected 1 ExportHTML call, got %d", fb.exportCalls)
 	}
-	viewPlain := ansi.Strip(m.View())
-	if !strings.Contains(viewPlain, "/tmp/agent-xray-codex-1790.html") {
-		t.Fatalf("expected export toast containing output path:\n%s", viewPlain)
+	if !strings.Contains(ansi.Strip(m.View()), "/tmp/agent-xray-codex-1790.html") {
+		t.Fatalf("expected export toast containing output path")
 	}
 }
 
 func TestLiveWatchPreservesUIStateAndCancelsCleanly(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
-	// Set search query, move to Tab 2 (Waterfall), pick sp-tool-2, open Inspector.
 	m.searchQuery = "lock"
 	m, _ = sendKey(t, m, "2")
 	m.syncWaterfallCursorBySpanID("sp-tool-2")
@@ -1383,10 +1838,10 @@ func TestLiveWatchPreservesUIStateAndCancelsCleanly(t *testing.T) {
 		t.Fatalf("expected active live watch, got active=%v state=%q", m.watchActive, m.watchState)
 	}
 	if !strings.Contains(ansi.Strip(m.View()), "实时 ●") {
-		t.Fatalf("expected 实时 ● pill in top bar")
+		t.Fatalf("expected 实时 ● status in top bar")
 	}
 
-	// Simulate an incoming WatchEvent that appends a new round & span.
+	// Incoming WatchEvent updates session in-place WITHOUT resetting viewMode/tab/inspector/span/search!
 	updated := makeCodex1790Session(true)
 	updated.Rounds = append(updated.Rounds, ir.TraceRound{
 		RoundIndex: 6, ClockDomainID: "root", SpanID: "sp-r7", Model: "gpt-5.4",
@@ -1402,41 +1857,27 @@ func TestLiveWatchPreservesUIStateAndCancelsCleanly(t *testing.T) {
 	updated.RoundCount = ir.IntPtr(len(updated.Rounds))
 
 	next, _ := m.Update(watchEventMsg{
-		seq: m.watchSeq,
-		event: WatchEvent{
-			LiveState: "active",
-			Session:   updated,
-		},
+		seq:   m.watchSeq,
+		event: WatchEvent{LiveState: "active", Session: updated},
 	})
 	m = next.(Model)
 
-	if m.activeTab != TabWaterfall {
-		t.Fatalf("Live Watch reset activeTab to %v", m.activeTab)
+	if m.viewMode != ViewDetail || m.activeTab != TabWaterfall || !m.inspectorOpen {
+		t.Fatalf("Live Watch disrupted view state: mode=%v tab=%v open=%v", m.viewMode, m.activeTab, m.inspectorOpen)
 	}
-	if !m.inspectorOpen {
-		t.Fatalf("Live Watch closed Inspector")
-	}
-	if m.inspectorSpanID != "sp-tool-2" || m.selectedSpanID != "sp-tool-2" {
-		t.Fatalf("Live Watch lost selected span: insp=%q sel=%q", m.inspectorSpanID, m.selectedSpanID)
-	}
-	if m.searchQuery != "lock" {
-		t.Fatalf("Live Watch cleared searchQuery: %q", m.searchQuery)
+	if m.inspectorSpanID != "sp-tool-2" || m.selectedSpanID != "sp-tool-2" || m.searchQuery != "lock" {
+		t.Fatalf("Live Watch lost selection/search: insp=%q sel=%q q=%q", m.inspectorSpanID, m.selectedSpanID, m.searchQuery)
 	}
 	if len(m.currentSession.Rounds) != 7 {
-		t.Fatalf("Live Watch did not update session rounds in place: got %d", len(m.currentSession.Rounds))
+		t.Fatalf("Live Watch did not update rounds in place: got %d", len(m.currentSession.Rounds))
 	}
 
-	// Idle transition updates pill cleanly.
-	next, _ = m.Update(watchEventMsg{
-		seq:   m.watchSeq,
-		event: WatchEvent{LiveState: "idle"},
-	})
+	next, _ = m.Update(watchEventMsg{seq: m.watchSeq, event: WatchEvent{LiveState: "idle"}})
 	m = next.(Model)
 	if !strings.Contains(ansi.Strip(m.View()), "待机") {
-		t.Fatalf("expected 待机 pill after idle WatchEvent")
+		t.Fatalf("expected 待机 after idle WatchEvent")
 	}
 
-	// Quit cancels watch context cleanly with zero goroutine leak.
 	m, quitCmd := sendKey(t, m, "q")
 	if quitCmd == nil {
 		t.Fatalf("expected tea.Quit command on q")
@@ -1452,136 +1893,357 @@ func TestLiveWatchPreservesUIStateAndCancelsCleanly(t *testing.T) {
 
 func TestKiroNilVsZeroEpistemicRendering(t *testing.T) {
 	fb := newFakeBackend()
-	m := bootTestModel(t, fb, 140, 40)
+	m := bootIndexModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 40)
 
-	// Navigate to kiro-nil (index 1).
-	m, cmd := sendKey(t, m, "j")
+	// Open kiro-nil (index 1).
+	m, _ = sendKey(t, m, "j")
+	m, cmd := sendKey(t, m, "enter")
 	m = applyCmd(t, m, cmd)
 	if m.currentSession == nil || m.currentSession.ID != "kiro-nil" {
-		t.Fatalf("expected kiro-nil loaded, got %#v", m.currentSession)
+		t.Fatalf("expected kiro-nil loaded")
 	}
 
 	ecgPlain := ansi.Strip(m.View())
-	if !strings.Contains(ecgPlain, "缺口 3") {
-		t.Fatalf("expected 缺口 3 indicator for Kiro session:\n%s", ecgPlain)
+	for _, want := range []string{"缺口 3", "~90.0K", "缓存 —", "注：缺口 token_usage_unreported"} {
+		if !strings.Contains(ecgPlain, want) {
+			t.Fatalf("Kiro Overview missing %q:\n%s", want, ecgPlain)
+		}
 	}
-	if !strings.Contains(ecgPlain, "~90.0K") {
-		t.Fatalf("expected runtime-estimated ~90.0K peak context:\n%s", ecgPlain)
+	if strings.Contains(ecgPlain, "0.0%") || strings.Contains(ecgPlain, "NaN") || strings.Contains(ecgPlain, "▒") {
+		t.Fatalf("Kiro nil session must render Braille curve (no ▒, no 0.0%%, no NaN):\n%s", ecgPlain)
 	}
-	if !strings.Contains(ecgPlain, "缓存 —") {
-		t.Fatalf("expected 缓存 — (not 0%%) for nil cache hit rate:\n%s", ecgPlain)
-	}
-	if strings.Contains(ecgPlain, "0.0%") || strings.Contains(ecgPlain, "NaN") {
-		t.Fatalf("Kiro nil session must never render fake 0.0%% or NaN:\n%s", ecgPlain)
-	}
-	if !strings.Contains(ecgPlain, "▒") {
-		t.Fatalf("Kiro runtime_estimated ECG must render ▒ estimated bars")
-	}
-	if !strings.Contains(ecgPlain, "注：缺口 token_usage_unreported") {
-		t.Fatalf("expected quiet coverage gap footnote below ECG chart:\n%s", ecgPlain)
+	if !containsBrailleInk(ecgPlain) {
+		t.Fatalf("Kiro runtime_estimated ECG must render Unicode Braille curve:\n%s", ecgPlain)
 	}
 
-	// Waterfall unmeasured tool duration must render ◆ diamond marker.
+	// Timeline unmeasured tool duration must render ◆ diamond marker.
 	m, _ = sendKey(t, m, "2")
-	wfPlain := ansi.Strip(m.View())
-	if !strings.Contains(wfPlain, "◆") {
-		t.Fatalf("expected ◆ unmeasured duration marker in Waterfall:\n%s", wfPlain)
+	if !strings.Contains(ansi.Strip(m.View()), "◆") {
+		t.Fatalf("expected ◆ unmeasured duration marker in Timeline")
 	}
 
-	// Audit Rule Coverage Matrix must mark skipped rule as 已跳过, never 0 findings.
+	// Hotspots & Audit: Time metric shows honest unmeasured notice; Rule Coverage marks skipped!
 	m, _ = sendKey(t, m, "3")
 	auditPlain := ansi.Strip(m.View())
-	if !strings.Contains(auditPlain, "已跳过") || !strings.Contains(auditPlain, "token_usage_unreported") {
-		t.Fatalf("expected 已跳过 rule with missing gap in Audit view:\n%s", auditPlain)
+	if !strings.Contains(auditPlain, "未记录有效耗时遥测") || !strings.Contains(auditPlain, "已跳过") || !strings.Contains(auditPlain, "token_usage_unreported") {
+		t.Fatalf("expected honest unmeasured hotspot + 已跳过 rule in Tab 3:\n%s", auditPlain)
 	}
 }
 
-func TestNewProgramConstructors(t *testing.T) {
-	fb := newFakeBackend()
-	if p := NewProgram(fb, ir.AgentCodex); p == nil {
-		t.Fatalf("NewProgram returned nil")
+func TestActiveTimeWaterfallCompressesOvernightGapsAndTurnZoom(t *testing.T) {
+	const (
+		hourMs = int64(3_600_000)
+		minMs  = int64(60_000)
+	)
+	wallMs := 52 * hourMs
+	t2Start := 51*hourMs + 5*minMs
+
+	sess := &ir.TraceSession{
+		TraceSessionSummary: ir.TraceSessionSummary{
+			ID:              "overnight-52h",
+			Agent:           ir.AgentCodex,
+			NativeSessionID: "rollout-52h",
+			Title:           "Overnight 52h debugging session",
+			CWD:             "/repo/matrixone",
+			Models:          []string{"gpt-5.4"},
+			WallDurationMs:  ir.Int64Ptr(wallMs),
+			RoundCount:      ir.IntPtr(2),
+			ToolCallCount:   ir.IntPtr(2),
+			Integrity:       ir.IntegrityConsistent,
+			HeadlineHealth:  ir.HealthHealthy,
+		},
+		IRVersion: ir.IRVersion,
+		ClockDomains: []ir.ClockDomain{
+			{ClockDomainID: "root", Kind: ir.ClockDomainRoot, Label: "Main Session", ExtentMs: ir.Int64Ptr(wallMs)},
+		},
+		Spans: []ir.TraceSpan{
+			{SpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanSession, Label: "Session", StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(wallMs), DurationMs: ir.Int64Ptr(wallMs), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-t2", ParentSpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanTurn, Label: "Turn 2", StartOffsetMs: ir.Int64Ptr(t2Start), EndOffsetMs: ir.Int64Ptr(t2Start + 5*minMs), DurationMs: ir.Int64Ptr(5 * minMs), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-t1", ParentSpanID: "sp-ses", ClockDomainID: "root", Kind: ir.SpanTurn, Label: "Turn 1", StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(5 * minMs), DurationMs: ir.Int64Ptr(5 * minMs), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-r2", ParentSpanID: "sp-t2", ClockDomainID: "root", Kind: ir.SpanModelRound, Label: "Round 2", RoundIndex: ir.IntPtr(1), StartOffsetMs: ir.Int64Ptr(t2Start), EndOffsetMs: ir.Int64Ptr(t2Start + 2*minMs), DurationMs: ir.Int64Ptr(2 * minMs), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-tool-2", ParentSpanID: "sp-r2", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "shell: go test -race ./pkg/lockservice -run TestDeadlock", RoundIndex: ir.IntPtr(1), StartOffsetMs: ir.Int64Ptr(t2Start + 2*minMs), EndOffsetMs: ir.Int64Ptr(t2Start + 5*minMs), DurationMs: ir.Int64Ptr(3 * minMs), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true, Tool: &ir.ToolSpanDetail{ToolName: "shell", ToolCategory: ir.ToolShell}},
+			{SpanID: "sp-r1", ParentSpanID: "sp-t1", ClockDomainID: "root", Kind: ir.SpanModelRound, Label: "Round 1", RoundIndex: ir.IntPtr(0), StartOffsetMs: ir.Int64Ptr(0), EndOffsetMs: ir.Int64Ptr(2 * minMs), DurationMs: ir.Int64Ptr(2 * minMs), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true},
+			{SpanID: "sp-tool-1", ParentSpanID: "sp-r1", ClockDomainID: "root", Kind: ir.SpanToolCall, Label: "shell: make build", RoundIndex: ir.IntPtr(0), StartOffsetMs: ir.Int64Ptr(2 * minMs), EndOffsetMs: ir.Int64Ptr(5 * minMs), DurationMs: ir.Int64Ptr(3 * minMs), Outcome: ir.OutcomeSucceeded, StartObserved: true, TerminalObserved: true, Tool: &ir.ToolSpanDetail{ToolName: "shell", ToolCategory: ir.ToolShell}},
+		},
+		Redacted: true,
 	}
-	if p := NewProgramWithRedact(fb, ir.AgentCodex, false); p == nil {
-		t.Fatalf("NewProgramWithRedact returned nil")
+
+	fb := &fakeBackend{
+		sessions: []ir.TraceSessionSummary{sess.TraceSessionSummary},
+		fullByID: map[string]*ir.TraceSession{sess.ID: sess},
 	}
-	if p := NewProgramWithOptions(fb, Options{InitialAgent: ir.AgentCodex, Redact: true, Lang: "en"}); p == nil {
-		t.Fatalf("NewProgramWithOptions returned nil")
+	m := bootDetailModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 36)
+	m, _ = sendKey(t, m, "2")
+
+	if m.waterfallScaleMode != ScaleActive {
+		t.Fatalf("expected default ScaleActive, got %v", m.waterfallScaleMode)
+	}
+	activePlain := ansi.Strip(m.View())
+	// Full 140-col width renders long shell command completely without cramped 36-col sidebar truncation!
+	if !strings.Contains(activePlain, "go test -race ./pkg/lockservice -run TestDeadlock") {
+		t.Fatalf("140-col full-width Timeline should display long tool command untruncated:\n%s", activePlain)
+	}
+	if !strings.Contains(activePlain, "活跃比例 (已折闲置)") || !strings.Contains(activePlain, "闲置 51h00m") {
+		t.Fatalf("expected Active scale idle-folded divider:\n%s", activePlain)
+	}
+
+	// Verify chronological parent-child order.
+	idxT1 := strings.Index(activePlain, "Turn 1")
+	idxR1 := strings.Index(activePlain, "Round 1")
+	idxTool1 := strings.Index(activePlain, "shell: make build")
+	idxIdle := strings.Index(activePlain, "闲置 51h00m")
+	idxT2 := strings.Index(activePlain, "Turn 2")
+	idxR2 := strings.Index(activePlain, "Round 2")
+	if !(idxT1 > 0 && idxT1 < idxR1 && idxR1 < idxTool1 && idxTool1 < idxIdle && idxIdle < idxT2 && idxT2 < idxR2) {
+		t.Fatalf("hierarchical ordering broken: T1=%d R1=%d Tool1=%d Idle=%d T2=%d R2=%d",
+			idxT1, idxR1, idxTool1, idxIdle, idxT2, idxR2)
+	}
+
+	// Cursor skips non-selectable idle divider.
+	m.syncWaterfallCursorBySpanID("sp-tool-1")
+	m, _ = sendKey(t, m, "j")
+	if m.selectedSpanID != "sp-t2" {
+		t.Fatalf("expected j to skip idle divider to sp-t2, got %q", m.selectedSpanID)
+	}
+
+	// 'z' cycles ScaleActive -> ScaleTurn -> ScaleGlobal -> ScaleActive.
+	m, _ = sendKey(t, m, "z")
+	if m.waterfallScaleMode != ScaleTurn || !strings.Contains(ansi.Strip(m.View()), "聚焦 Turn 2 (5m00s)") {
+		t.Fatalf("expected ScaleTurn focused on Turn 2")
+	}
+	m, _ = sendKey(t, m, "z")
+	if m.waterfallScaleMode != ScaleGlobal || strings.Contains(ansi.Strip(m.View()), "闲置 51h00m") {
+		t.Fatalf("expected ScaleGlobal without folded idle divider")
+	}
+	m, _ = sendKey(t, m, "z")
+	if m.waterfallScaleMode != ScaleActive {
+		t.Fatalf("expected cycle back to ScaleActive")
 	}
 }
 
-func TestECGYAxisTickNoTruncationAndNewModelWithRedact(t *testing.T) {
-	fb := newFakeBackend()
-	m := NewModelWithRedact(fb, "", false)
-	if m.redact {
-		t.Fatalf("NewModelWithRedact(..., false) should initialize redact=false")
+func TestExplorerSmartNoiseFilterAndNoHollowDotsSpam(t *testing.T) {
+	now := time.Now()
+	todayISO := now.Format(time.RFC3339)
+	olderISO := now.Add(-48 * time.Hour).Format(time.RFC3339)
+	olderLabel := now.Add(-48 * time.Hour).In(now.Location()).Format("01-02")
+
+	noisePrompts := []string{
+		"Strictly READ-ONLY audit of PR #1234",
+		"You are a thorough code reviewer",
+		"You are analyzing nightly logs",
+		"You are Wave 2 verifier",
+		"You are investigating lock timeout",
+		"You are this swarm patrol worker",
+		"You are the Wave 3 coordinator",
+		"interruption: check CI run status",
+		"Perform an independent preflight check",
 	}
-	nm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
-	m = nm.(Model)
-	m = applyCmd(t, m, m.Init())
+
+	sessions := make([]ir.TraceSessionSummary, 0, 80)
+	fullByID := make(map[string]*ir.TraceSession, 80)
+
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("real-%02d", i)
+		title := fmt.Sprintf("Fix txn engine conflict #%d", i)
+		sizeBytes := int64(250_000)
+		tsISO := olderISO
+		health := ir.HealthUnknown
+		roundCnt := 4
+		if i == 0 {
+			title = "continue"
+			sizeBytes = 42 * 1024 * 1024 / 10
+			tsISO = todayISO
+			roundCnt = 18
+		} else if i == 1 {
+			sizeBytes = int64(69 * 1024 * 1024)
+			health = ir.HealthWarning
+			roundCnt = 120
+		}
+		sum := ir.TraceSessionSummary{
+			ID:              id,
+			Agent:           ir.AgentCodex,
+			NativeSessionID: id,
+			Title:           title,
+			CWD:             "/repo/matrixone",
+			SourceSizeBytes: sizeBytes,
+			UpdatedAtISO:    tsISO,
+			RoundCount:      ir.IntPtr(roundCnt),
+			HeadlineHealth:  health,
+		}
+		sessions = append(sessions, sum)
+		fullByID[id] = &ir.TraceSession{TraceSessionSummary: sum, IRVersion: ir.IRVersion}
+	}
+
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("noise-%02d", i)
+		sum := ir.TraceSessionSummary{
+			ID:              id,
+			Agent:           ir.AgentCodex,
+			NativeSessionID: id,
+			SourceSizeBytes: 24_000,
+			UpdatedAtISO:    olderISO,
+			HeadlineHealth:  ir.HealthUnknown,
+		}
+		switch i % 3 {
+		case 0:
+			sum.ParentSessionID = "real-00"
+			sum.Title = "subagent helper slice"
+		case 1:
+			sum.Title = noisePrompts[(i/3)%len(noisePrompts)]
+		case 2:
+			sum.Agent = ir.AgentAstra
+			sum.CWD = ""
+			sum.SourceSizeBytes = 40_000
+			sum.Title = "quick patrol status check"
+		}
+		sessions = append(sessions, sum)
+		fullByID[id] = &ir.TraceSession{TraceSessionSummary: sum, IRVersion: ir.IRVersion}
+	}
+
+	fb := &fakeBackend{sessions: sessions, fullByID: fullByID}
+	m := bootIndexModel(t, fb, Options{Redact: true, Lang: LangZH}, 140, 36)
+
+	if m.noiseFilter != FilterSmart || len(m.filtered) != 20 {
+		t.Fatalf("FilterSmart on 80-session corpus expected 20 real sessions, got mode=%v len=%d", m.noiseFilter, len(m.filtered))
+	}
 
 	plain := ansi.Strip(m.View())
-	if !strings.Contains(plain, "未脱敏") {
-		t.Fatalf("expected 未脱敏 status when initialized with redact=false:\n%s", plain)
+	for _, want := range []string{"精选 20/80", "f:精选", "4.2M · 18r", "69M · 120r", "matrixone · continue", olderLabel} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("ViewIndex missing %q:\n%s", want, plain)
+		}
 	}
-	if !strings.Contains(plain, "200.0K  ") {
-		t.Fatalf("expected full 6-char quiet Y-axis tick '200.0K  ' without truncation:\n%s", plain)
+	if strings.Contains(plain, "◌") {
+		t.Fatalf("ViewIndex must NEVER spam hollow '◌' dots:\n%s", plain)
 	}
-	fb.mu.Lock()
-	defer fb.mu.Unlock()
-	if len(fb.loadCalls) == 0 || fb.loadCalls[0].Redact {
-		t.Fatalf("expected LoadSession called with Redact=false, got %+v", fb.loadCalls)
+
+	// 'f' cycles FilterSmart -> FilterAll (80) -> FilterHeavy (2) -> FilterSmart (20).
+	m, _ = sendKey(t, m, "f")
+	if m.noiseFilter != FilterAll || len(m.filtered) != 80 {
+		t.Fatalf("first 'f' expected FilterAll(80), got %v(%d)", m.noiseFilter, len(m.filtered))
+	}
+	m, _ = sendKey(t, m, "f")
+	if m.noiseFilter != FilterHeavy || len(m.filtered) != 2 {
+		t.Fatalf("second 'f' expected FilterHeavy(2), got %v(%d)", m.noiseFilter, len(m.filtered))
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "长/重 2/80") {
+		t.Fatalf("expected '长/重 2/80' in macro stats")
+	}
+	m, _ = sendKey(t, m, "f")
+	if m.noiseFilter != FilterSmart || len(m.filtered) != 20 {
+		t.Fatalf("third 'f' expected FilterSmart(20), got %v(%d)", m.noiseFilter, len(m.filtered))
+	}
+
+	// Small <= 50 corpus must NEVER hide any session under default FilterSmart.
+	smallSessions := make([]ir.TraceSessionSummary, 0, 50)
+	smallFull := make(map[string]*ir.TraceSession, 50)
+	for i := 0; i < 50; i++ {
+		id := fmt.Sprintf("fix-%02d", i)
+		sum := ir.TraceSessionSummary{
+			ID: id, Agent: ir.AgentAstra, NativeSessionID: id,
+			ParentSessionID: "parent-0", Title: "Strictly READ-ONLY fixture",
+			SourceSizeBytes: 1024, HeadlineHealth: ir.HealthUnknown,
+		}
+		smallSessions = append(smallSessions, sum)
+		smallFull[id] = &ir.TraceSession{TraceSessionSummary: sum, IRVersion: ir.IRVersion}
+	}
+	sm := bootIndexModel(t, &fakeBackend{sessions: smallSessions, fullByID: smallFull}, Options{Redact: true, Lang: LangZH}, 120, 30)
+	if len(sm.filtered) != 50 {
+		t.Fatalf("FilterSmart must NEVER hide sessions when len <= 50, got %d/50", len(sm.filtered))
 	}
 }
 
-func TestMinimalistVisualPurityZeroEmojisAndZeroBoxCages(t *testing.T) {
+func TestMinimalistVisualPurityZeroEmojisZeroBoxCagesZeroHollowDots(t *testing.T) {
 	forbiddenEmojis := []string{"⏳", "⚠", "♻", "⚡", "✖", "📋", "🔍"}
 	forbiddenBoxes := []string{"┌", "┐", "└", "┘"}
 
 	for _, lang := range []string{LangZH, LangEN} {
 		fb := newFakeBackend()
-		m := bootTestModelWithOptions(t, fb, Options{Redact: true, Lang: lang}, 120, 34)
+		m := bootIndexModel(t, fb, Options{Redact: true, Lang: lang}, 140, 40)
 
-		// Pin session A and load session B briefly to populate Diff, then inspect all views.
-		m, _ = sendKey(t, m, "c")
-		m, cmd := sendKey(t, m, "j")
+		assertChromeNoBg := func(name, raw string) {
+			t.Helper()
+			lines := strings.Split(raw, "\n")
+			if len(lines) < 4 {
+				return
+			}
+			for _, idx := range []int{0, 1, len(lines) - 2, len(lines) - 1} {
+				if strings.Contains(lines[idx], ";48;") || strings.Contains(lines[idx], "[48;") {
+					t.Fatalf("[%s] %s chrome line %d emitted forbidden background fill ANSI: %q", lang, name, idx, lines[idx])
+				}
+			}
+		}
+
+		indexRaw := m.View()
+		assertChromeNoBg("index", indexRaw)
+		indexView := ansi.Strip(indexRaw)
+
+		// Pin A & open Diff on B.
+		m, cmd := sendKey(t, m, "c")
 		m = applyCmd(t, m, cmd)
-		m, _ = sendKey(t, m, "4")
-		diffView := ansi.Strip(m.View())
+		m, _ = sendKey(t, m, "j")
+		m, cmd = sendKey(t, m, "c")
+		m = applyCmd(t, m, cmd)
+		diffRaw := m.View()
+		assertChromeNoBg("diff", diffRaw)
+		diffView := ansi.Strip(diffRaw)
 
-		// Return to rich codex-1790 session.
-		m.focus = FocusExplorer
+		// Return to Index and open rich codex-1790.
+		m, _ = sendKey(t, m, "esc")
 		m.explorerCursor = 0
 		m, cmd = sendKey(t, m, "enter")
 		m = applyCmd(t, m, cmd)
 
 		m, _ = sendKey(t, m, "1")
-		ecgView := ansi.Strip(m.View())
+		ecgRaw := m.View()
+		assertChromeNoBg("overview-ecg", ecgRaw)
+		ecgView := ansi.Strip(ecgRaw)
 
 		m, _ = sendKey(t, m, "2")
-		wfView := ansi.Strip(m.View())
+		wfRaw := m.View()
+		assertChromeNoBg("timeline", wfRaw)
+		wfView := ansi.Strip(wfRaw)
 		if strings.Contains(wfView, "····") {
-			t.Fatalf("[%s] Waterfall must float bars in clean whitespace without dot-matrix filler:\n%s", lang, wfView)
+			t.Fatalf("[%s] Timeline must float bars in pure negative space without dot-matrix filler", lang)
 		}
 		if !strings.Contains(wfView, "━━") {
-			t.Fatalf("[%s] Waterfall should render crisp ━━ horizontal bars:\n%s", lang, wfView)
-		}
-		if strings.Contains(wfView, "[RND]") || strings.Contains(wfView, "[SH ]") {
-			t.Fatalf("[%s] Waterfall should use compact lowercase kind tags without brackets:\n%s", lang, wfView)
+			t.Fatalf("[%s] Timeline should render crisp ━━ horizontal bars", lang)
 		}
 
+		// Execution Tree ('t') must use rounded '╰─' branches (zero box-corner '└')!
+		m, _ = sendKey(t, m, "t")
+		treeRaw := m.View()
+		assertChromeNoBg("timeline-tree", treeRaw)
+		treeView := ansi.Strip(treeRaw)
+		if !strings.Contains(treeView, "╰─") {
+			t.Fatalf("[%s] Execution Tree should render rounded '╰─' branch:\n%s", lang, treeView)
+		}
+		m, _ = sendKey(t, m, "t")
+
 		m, _ = sendKey(t, m, "3")
-		auditView := ansi.Strip(m.View())
+		hotTimeRaw := m.View()
+		assertChromeNoBg("hotspots-time", hotTimeRaw)
+		hotTimeView := ansi.Strip(hotTimeRaw)
+		m, _ = sendKey(t, m, "m")
+		hotBytesRaw := m.View()
+		assertChromeNoBg("hotspots-bytes", hotBytesRaw)
+		hotBytesView := ansi.Strip(hotBytesRaw)
 
 		m, _ = sendKey(t, m, "2")
 		m, _ = sendKey(t, m, "i")
-		inspView := ansi.Strip(m.View())
+		inspRaw := m.View()
+		assertChromeNoBg("inspector", inspRaw)
+		inspView := ansi.Strip(inspRaw)
 
 		for name, view := range map[string]string{
-			"ecg":       ecgView,
-			"waterfall": wfView,
-			"audit":     auditView,
-			"diff":      diffView,
-			"inspector": inspView,
+			"index":          indexView,
+			"overview-ecg":   ecgView,
+			"timeline":       wfView,
+			"timeline-tree":  treeView,
+			"hotspots-time":  hotTimeView,
+			"hotspots-bytes": hotBytesView,
+			"diff":           diffView,
+			"inspector":      inspView,
 		} {
 			for _, emo := range forbiddenEmojis {
 				if strings.Contains(view, emo) {
@@ -1590,38 +2252,66 @@ func TestMinimalistVisualPurityZeroEmojisAndZeroBoxCages(t *testing.T) {
 			}
 			for _, box := range forbiddenBoxes {
 				if strings.Contains(view, box) {
-					t.Fatalf("[%s] %s contained forbidden outer box border %q:\n%s", lang, name, box, view)
+					t.Fatalf("[%s] %s contained forbidden box border %q:\n%s", lang, name, box, view)
 				}
 			}
-			for _, bracketTag := range []string{"[CDX]", "[AST]", "[CLD]", "[KIR]", "[AGY]"} {
+			if strings.Contains(view, "◌") {
+				t.Fatalf("[%s] %s contained forbidden hollow '◌' spam:\n%s", lang, name, view)
+			}
+			if strings.Contains(view, "……") {
+				t.Fatalf("[%s] %s contained forbidden double-ellipsis '……':\n%s", lang, name, view)
+			}
+			for _, bracketTag := range []string{"[CDX]", "[AST]", "[CLD]", "[KIR]", "[AGY]", "[RND]", "[SH ]"} {
 				if strings.Contains(view, bracketTag) {
-					t.Fatalf("[%s] %s contained legacy bracketed agent tag %q:\n%s", lang, name, bracketTag, view)
+					t.Fatalf("[%s] %s contained legacy bracketed tag %q:\n%s", lang, name, bracketTag, view)
 				}
 			}
 		}
 
-		// Help modal must also have zero forbidden emojis.
+		// Help modal must also have zero forbidden emojis and zero box-cage corners.
 		m, _ = sendKey(t, m, "?")
 		helpView := ansi.Strip(m.View())
 		for _, emo := range forbiddenEmojis {
 			if strings.Contains(helpView, emo) {
-				t.Fatalf("[%s] help modal contained forbidden emoji %q:\n%s", lang, emo, helpView)
+				t.Fatalf("[%s] help modal contained forbidden emoji %q", lang, emo)
 			}
 		}
+		for _, box := range forbiddenBoxes {
+			if strings.Contains(helpView, box) {
+				t.Fatalf("[%s] help modal contained forbidden square corner %q", lang, box)
+			}
+		}
+	}
+}
 
-		// Verify 3-pane 140x40 ECG+Inspector split ledger produces zero double-ellipses ("……")
-		// and preserves full "native (exact)" without an orphaned "…" header column.
-		m, _ = sendKey(t, m, "esc")
-		nm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
-		m = nm.(Model)
-		m, _ = sendKey(t, m, "1")
-		m, _ = sendKey(t, m, "i")
-		splitECG := ansi.Strip(m.View())
-		if strings.Contains(splitECG, "……") {
-			t.Fatalf("[%s] 140x40 3-pane ECG ledger produced double-ellipsis '……':\n%s", lang, splitECG)
-		}
-		if !strings.Contains(splitECG, "native (exact)") {
-			t.Fatalf("[%s] 140x40 3-pane ECG ledger should render unclipped 'native (exact)':\n%s", lang, splitECG)
-		}
+func TestNewModelWithRedactAndProgramConstructors(t *testing.T) {
+	fb := newFakeBackend()
+	m := NewModelWithRedact(fb, "", false)
+	if m.redact {
+		t.Fatalf("NewModelWithRedact(..., false) should initialize redact=false")
+	}
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m = nm.(Model)
+	m = applyCmd(t, m, m.Init())
+	if !strings.Contains(ansi.Strip(m.View()), "未脱敏") {
+		t.Fatalf("expected 未脱敏 status on ViewIndex when redact=false")
+	}
+
+	m, cmd := sendKey(t, m, "enter")
+	m = applyCmd(t, m, cmd)
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if len(fb.loadCalls) == 0 || fb.loadCalls[0].Redact {
+		t.Fatalf("expected LoadSession called with Redact=false, got %+v", fb.loadCalls)
+	}
+
+	if p := NewProgram(fb, ir.AgentCodex); p == nil {
+		t.Fatalf("NewProgram returned nil")
+	}
+	if p := NewProgramWithRedact(fb, ir.AgentCodex, false); p == nil {
+		t.Fatalf("NewProgramWithRedact returned nil")
+	}
+	if p := NewProgramWithOptions(fb, Options{InitialAgent: ir.AgentCodex, Redact: true, Lang: "en"}); p == nil {
+		t.Fatalf("NewProgramWithOptions returned nil")
 	}
 }

@@ -278,3 +278,75 @@ func TestNormalizeHashTruncateAndPreview(t *testing.T) {
 		t.Fatalf("truncated PEM leaked: %q", pemPrev)
 	}
 }
+
+func TestCleanTitleText(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain_prompt_preserved",
+			in:   "Fix lock contention in pkg/sql/plan",
+			want: "Fix lock contention in pkg/sql/plan",
+		},
+		{
+			name: "angle_bracket_non_boilerplate_preserved",
+			in:   "<nil> pointer dereference in executor",
+			want: "<nil> pointer dereference in executor",
+		},
+		{
+			name: "environment_context_only_skipped",
+			in:   "<environment_context>\n  <cwd>/Users/dev/repo</cwd>\n  <shell>zsh</shell>\n</environment_context>",
+			want: "",
+		},
+		{
+			name: "environment_context_truncated_skipped",
+			in:   "<environment_context>\n  <cwd>/Users/dev/repo</cwd>\n  <shell>zsh",
+			want: "",
+		},
+		{
+			name: "environment_context_prefix_stripped",
+			in:   "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>\n\nImplement issue #31707",
+			want: "Implement issue #31707",
+		},
+		{
+			name: "agents_md_with_instructions_only_skipped",
+			in:   "# AGENTS.md instructions\n\n<INSTRUCTIONS>\n# Global engineering rules\n</INSTRUCTIONS>",
+			want: "",
+		},
+		{
+			name: "agents_md_with_instructions_prefix_stripped",
+			in:   "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nRules here\n</INSTRUCTIONS>\nFix deadlock in txn.go",
+			want: "Fix deadlock in txn.go",
+		},
+		{
+			name: "agents_md_standalone_skipped",
+			in:   "# AGENTS.md instructions\n\nFollow strict repo rules",
+			want: "",
+		},
+		{
+			name: "instructions_block_prefix_stripped",
+			in:   "<INSTRUCTIONS>Never skip tests</INSTRUCTIONS>\n<environment_context><cwd>/tmp</cwd></environment_context>\nAudit cache hit rate",
+			want: "Audit cache hit rate",
+		},
+		{
+			name: "user_request_unwrapped_and_metadata_dropped",
+			in:   "<USER_REQUEST>\n帮我看下架构设计\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>",
+			want: "帮我看下架构设计",
+		},
+		{
+			name: "system_message_only_skipped",
+			in:   "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>internal</SYSTEM_MESSAGE>",
+			want: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CleanTitleText(tc.in); got != tc.want {
+				t.Errorf("CleanTitleText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

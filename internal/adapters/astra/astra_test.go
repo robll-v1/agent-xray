@@ -332,3 +332,95 @@ func TestAstraRealCorpusReadOnlySmoke(t *testing.T) {
 			sess.ID, sess.SourceSizeBytes, dp, len(sess.Rounds), *sess.ToolCallCount, len(sess.Compactions), len(sess.CoverageGaps), len(sess.IntegrityIssues))
 	}
 }
+
+func TestAstraChronologicalParentChildTreeOrderAndTitleClean(t *testing.T) {
+	tmpDir := t.TempDir()
+	jPath := filepath.Join(tmpDir, "sessions", "44444444-4444-4444-4444-444444444444.jsonl")
+	if err := os.MkdirAll(filepath.Dir(jPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	content := strings.Join([]string{
+		`{"type":"session_start","ts":"2026-12-25T10:00:00Z","session_id":"44444444-4444-4444-4444-444444444444"}`,
+		`{"type":"transcript_item","ts":"2026-12-25T10:00:01Z","transcript_item":{"message":{"role":"user","content":"<environment_context>\n<cwd>/tmp/demo</cwd>\n</environment_context>"}}}`,
+		`{"type":"context_assembly_recorded","ts":"2026-12-25T10:00:02Z","turn":1,"context_assembly_trace":{"token_budget":{"total_used":12000,"max_tokens":200000,"compression_triggered":true}}}`,
+		`{"type":"llm_round","ts":"2026-12-25T10:00:03Z","turn":1,"model":"kimi-k3.1-pro","tokens_in":500,"cache_read_tokens":10000,"cache_creation_tokens":100,"tokens_out":80,"duration_ms":400}`,
+		`{"type":"turn","ts":"2026-12-25T10:00:05Z","turn":1,"model":"kimi-k3.1-pro","user_input":"# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>\nFix cache break bug","duration_ms":2500,"tool_calls":[{"tool_call_id":"tc-1","name":"read_file","ok":true,"ms":12,"args_full":"{\"path\":\"/tmp/demo/a.go\"}","result_preview":"package demo"}]}`,
+		`{"type":"turn","ts":"2026-12-25T10:01:00Z","turn":2,"model":"kimi-k3.1-pro","user_input":"Run unit tests","duration_ms":1500,"tokens_in":600,"cache_read_tokens":11000,"cache_creation_tokens":0,"tokens_out":50,"tool_calls":[{"tool_call_id":"tc-2","name":"bash","ok":true,"ms":500,"args_full":"{\"command\":\"go test ./...\"}","result_preview":"PASS"}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(jPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New()
+	sums, err := a.Discover([]string{filepath.Join(tmpDir, "sessions")}, adapters.DefaultParseOptions())
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("Discover got %d, err=%v", len(sums), err)
+	}
+	if sums[0].Title != "Fix cache break bug" {
+		t.Fatalf("Discover Title=%q want 'Fix cache break bug'", sums[0].Title)
+	}
+	if sums[0].UpdatedAtISO == "" || sums[0].SourceMtimeUnix <= 0 || sums[0].SourceSizeBytes <= 0 {
+		t.Fatalf("Discover missing Explorer metadata: %+v", sums[0])
+	}
+
+	sess, err := a.Parse(sums[0], adapters.DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if sess.Title != "Fix cache break bug" {
+		t.Fatalf("Parse Title=%q want 'Fix cache break bug'", sess.Title)
+	}
+
+	// Assert strict parent-before-child ordering and zero dangling ParentSpanIDs!
+	pos := make(map[string]int, len(sess.Spans))
+	var turn1Pos, round1Pos, tool1Pos, turn2Pos, round2Pos, tool2Pos int = -1, -1, -1, -1, -1, -1
+	for i, sp := range sess.Spans {
+		if sp.ParentSpanID != "" {
+			pPos, ok := pos[sp.ParentSpanID]
+			if !ok || pPos >= i {
+				t.Fatalf("span[%d] %s (%s) references ParentSpanID %q not emitted before it", i, sp.SpanID, sp.Kind, sp.ParentSpanID)
+			}
+		}
+		pos[sp.SpanID] = i
+		switch {
+		case sp.Kind == ir.SpanTurn && sp.Label == "Turn 1":
+			turn1Pos = i
+		case sp.Kind == ir.SpanTurn && sp.Label == "Turn 2":
+			turn2Pos = i
+		case sp.Kind == ir.SpanModelRound && sp.RoundIndex != nil && *sp.RoundIndex == 0:
+			round1Pos = i
+		case sp.Kind == ir.SpanModelRound && sp.RoundIndex != nil && *sp.RoundIndex == 1:
+			round2Pos = i
+		case sp.Kind == ir.SpanToolCall && sp.Tool != nil && sp.Tool.CallID == "tc-1":
+			tool1Pos = i
+		case sp.Kind == ir.SpanToolCall && sp.Tool != nil && sp.Tool.CallID == "tc-2":
+			tool2Pos = i
+		}
+	}
+	if !(turn1Pos >= 0 && turn1Pos < round1Pos && round1Pos < tool1Pos && tool1Pos < turn2Pos && turn2Pos < round2Pos && round2Pos < tool2Pos) {
+		t.Fatalf("Astra spans not in chronological tree order: t1=%d r1=%d tool1=%d t2=%d r2=%d tool2=%d",
+			turn1Pos, round1Pos, tool1Pos, turn2Pos, round2Pos, tool2Pos)
+	}
+
+	// Also verify explain_analyze fixture has zero dangling ParentSpanIDs and strict parent-before-child order.
+	eaSums, err := a.Discover([]string{filepath.Join("testdata", "sessions")}, adapters.DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("Discover testdata error: %v", err)
+	}
+	for _, s := range eaSums {
+		parsed, err := a.Parse(s, adapters.DefaultParseOptions())
+		if err != nil {
+			t.Fatalf("Parse %s error: %v", s.ID, err)
+		}
+		seen := make(map[string]int, len(parsed.Spans))
+		for i, sp := range parsed.Spans {
+			if sp.ParentSpanID != "" {
+				if _, ok := seen[sp.ParentSpanID]; !ok {
+					t.Fatalf("fixture %s span[%d] %s (%s) has dangling/later ParentSpanID %q", s.ID, i, sp.SpanID, sp.Kind, sp.ParentSpanID)
+				}
+			}
+			seen[sp.SpanID] = i
+		}
+	}
+}

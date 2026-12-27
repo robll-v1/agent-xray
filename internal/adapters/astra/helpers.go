@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"agent-xray/internal/adapters"
+	"agent-xray/internal/adapters/sourceutil"
 	"agent-xray/internal/ir"
 )
 
@@ -145,7 +146,8 @@ func makePreview(s string, opts adapters.ParseOptions, counts map[string]int) st
 }
 
 func makeTitle(s string, opts adapters.ParseOptions, counts map[string]int) string {
-	if strings.TrimSpace(s) == "" {
+	s = sourceutil.CleanTitleText(s)
+	if s == "" {
 		return ""
 	}
 	redacted := makePreview(s, adapters.ParseOptions{

@@ -276,6 +276,8 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 		updatedISO = ws.UpdatedAt
 	}
 
+	reachedEOF := false
+	lastHeaderTS := ""
 	if f, err := os.Open(path); err == nil {
 		defer f.Close()
 		reader := bufio.NewReaderSize(f, 8*1024)
@@ -294,6 +296,10 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 					}
 					// Skip parsing huge context_assembly_recorded lines during fast Discover header scan.
 					if bytes.Contains(prefix, []byte(`"context_assembly_recorded"`)) {
+						if readErr == io.EOF {
+							reachedEOF = true
+							break
+						}
 						if readErr != nil {
 							break
 						}
@@ -308,7 +314,7 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 							if startedISO == "" {
 								startedISO = hdr.TS
 							}
-							updatedISO = hdr.TS
+							lastHeaderTS = hdr.TS
 						}
 						if hdr.Model != "" {
 							models = appendUniqueString(models, hdr.Model)
@@ -332,6 +338,10 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 					}
 				}
 			}
+			if readErr == io.EOF {
+				reachedEOF = true
+				break
+			}
 			if readErr != nil {
 				break
 			}
@@ -342,10 +352,23 @@ func (a *Adapter) discoverFile(path string, fi os.FileInfo, opts adapters.ParseO
 
 	mtime := fi.ModTime().UTC()
 	if updatedISO == "" {
-		updatedISO = mtime.Format(time.RFC3339)
+		if reachedEOF && lastHeaderTS != "" {
+			updatedISO = lastHeaderTS
+		} else if t0, ok0 := parseTimestamp(startedISO); ok0 && mtime.Before(t0) {
+			if lastHeaderTS != "" {
+				updatedISO = lastHeaderTS
+			} else {
+				updatedISO = startedISO
+			}
+		} else {
+			updatedISO = mtime.Format(time.RFC3339)
+		}
 	}
 	if startedISO == "" {
-		startedISO = mtime.Format(time.RFC3339)
+		startedISO = updatedISO
+	}
+	if updatedISO == "" {
+		updatedISO = startedISO
 	}
 	var wallDur *int64
 	if t0, ok0 := parseTimestamp(startedISO); ok0 {
@@ -607,13 +630,17 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 		sawPartialUsage bool
 
 		// Context occupancy estimates keyed by turn number, plus latest fallback.
-		turnAssembly  = make(map[int]assemblyEstimate)
-		latestEst     *int64
-		latestMaxCtx  *int64
-		turnToRound   = make(map[int]int)
-		pendingOutB   int64
-		compactionSeq int
-		spanSeq       int
+		turnAssembly          = make(map[int]assemblyEstimate)
+		latestEst             *int64
+		latestMaxCtx          *int64
+		turnToRound           = make(map[int]int)
+		turnSpanIDByRound     = make(map[int]string)
+		turnSpanIDByTurn      = make(map[int]string)
+		llmRoundSpanIdxByTurn = make(map[int][]int)
+		latestTurnSpanID      string
+		pendingOutB           int64
+		compactionSeq         int
+		spanSeq               int
 	)
 
 	nextSpanID := func(prefix string) string {
@@ -792,6 +819,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 						}
 						rSpan := ir.TraceSpan{
 							SpanID:           roundSpanID,
+							ParentSpanID:     turnSpanIDByTurn[ev.Turn],
 							ClockDomainID:    "root",
 							Kind:             ir.SpanModelRound,
 							Label:            fmt.Sprintf("Round %d (%s)", roundIdx+1, ev.Model),
@@ -808,6 +836,9 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							SourceRef:        ref,
 						}
 						spans = append(spans, rSpan)
+						if ev.Turn > 0 {
+							llmRoundSpanIdxByTurn[ev.Turn] = append(llmRoundSpanIdxByTurn[ev.Turn], len(spans)-1)
+						}
 						rounds = append(rounds, ir.TraceRound{
 							RoundIndex:               roundIdx,
 							TurnID:                   turnIDStr(ev.Turn),
@@ -872,39 +903,13 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 						// Determine context assembly estimate for this turn.
 						var estTotal *int64
 						var maxCtx *int64
+						var compressionAE *assemblyEstimate
 						if ae, ok := turnAssembly[ev.Turn]; ok {
 							estTotal = ae.totalUsed
 							maxCtx = ae.maxTokens
 							if ae.compressionTriggered {
-								compactionSeq++
-								cSpanID := nextSpanID("compact")
-								cID := fmt.Sprintf("astra-comp-%d", compactionSeq)
-								rIdx := len(rounds)
-								spans = append(spans, ir.TraceSpan{
-									SpanID:           cSpanID,
-									ParentSpanID:     turnSpanID,
-									ClockDomainID:    "root",
-									Kind:             ir.SpanCompaction,
-									Label:            "Context compression triggered",
-									RoundIndex:       ir.IntPtr(rIdx),
-									StartOffsetMs:    startOff,
-									EndOffsetMs:      startOff,
-									DurationMs:       nil,
-									WallStartISO:     ev.TS,
-									Outcome:          ir.OutcomeSucceeded,
-									StartObserved:    startOff != nil,
-									TerminalObserved: true,
-									SourceRef:        ae.sourceRef,
-								})
-								compactions = append(compactions, ir.CompactionMarker{
-									ID:            cID,
-									RoundIndex:    rIdx,
-									ClockDomainID: "root",
-									SpanID:        cSpanID,
-									Source:        ir.CompactionNative,
-									Confidence:    ir.ConfidenceExact,
-									TriggerReason: "context_assembly_compression_triggered",
-								})
+								aeCopy := ae
+								compressionAE = &aeCopy
 							}
 						}
 						if estTotal == nil {
@@ -940,16 +945,23 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							})
 						}
 
+						// Emit Turn span FIRST (strictly before any child compaction/round/tool spans).
+						// If prior llm_round spans were already emitted for this turn, insert the Turn
+						// span directly before the first llm_round and attach their ParentSpanIDs.
+						turnRoundIndex := roundIdx
+						if prevRound, already := turnToRound[ev.Turn]; already && ev.Turn > 0 {
+							turnRoundIndex = prevRound
+						}
 						turnLabel := fmt.Sprintf("Turn %d", ev.Turn)
 						if ev.Turn == 0 {
-							turnLabel = fmt.Sprintf("Turn %d", roundIdx+1)
+							turnLabel = fmt.Sprintf("Turn %d", turnRoundIndex+1)
 						}
-						spans = append(spans, ir.TraceSpan{
+						turnSpan := ir.TraceSpan{
 							SpanID:           turnSpanID,
 							ClockDomainID:    "root",
 							Kind:             ir.SpanTurn,
 							Label:            turnLabel,
-							RoundIndex:       ir.IntPtr(roundIdx),
+							RoundIndex:       ir.IntPtr(turnRoundIndex),
 							StartOffsetMs:    startOff,
 							EndOffsetMs:      endOff,
 							DurationMs:       durMs,
@@ -959,9 +971,151 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							StartObserved:    startOff != nil,
 							TerminalObserved: true,
 							SourceRef:        ref,
-						})
+						}
+						if priorIdxs := llmRoundSpanIdxByTurn[ev.Turn]; ev.Turn > 0 && len(priorIdxs) > 0 {
+							insertPos := priorIdxs[0]
+							spans = append(spans, ir.TraceSpan{})
+							copy(spans[insertPos+1:], spans[insertPos:])
+							spans[insertPos] = turnSpan
+							for tk, idxs := range llmRoundSpanIdxByTurn {
+								for j := range idxs {
+									if idxs[j] >= insertPos {
+										idxs[j]++
+									}
+								}
+								llmRoundSpanIdxByTurn[tk] = idxs
+							}
+							for _, idx := range llmRoundSpanIdxByTurn[ev.Turn] {
+								spans[idx].ParentSpanID = turnSpanID
+								if spans[idx].RoundIndex != nil {
+									turnSpanIDByRound[*spans[idx].RoundIndex] = turnSpanID
+								}
+							}
+						} else {
+							spans = append(spans, turnSpan)
+						}
+						if ev.Turn > 0 {
+							turnSpanIDByTurn[ev.Turn] = turnSpanID
+						}
+						latestTurnSpanID = turnSpanID
 
-						// Build tool call spans for this turn.
+						// Emit assembly compaction child span AFTER its parent Turn span.
+						if compressionAE != nil {
+							compactionSeq++
+							cSpanID := nextSpanID("compact")
+							cID := fmt.Sprintf("astra-comp-%d", compactionSeq)
+							cRoundIdx := turnRoundIndex
+							spans = append(spans, ir.TraceSpan{
+								SpanID:           cSpanID,
+								ParentSpanID:     turnSpanID,
+								ClockDomainID:    "root",
+								Kind:             ir.SpanCompaction,
+								Label:            "Context compression triggered",
+								RoundIndex:       ir.IntPtr(cRoundIdx),
+								StartOffsetMs:    startOff,
+								EndOffsetMs:      startOff,
+								DurationMs:       nil,
+								WallStartISO:     ev.TS,
+								Outcome:          ir.OutcomeSucceeded,
+								StartObserved:    startOff != nil,
+								TerminalObserved: true,
+								SourceRef:        compressionAE.sourceRef,
+							})
+							compactions = append(compactions, ir.CompactionMarker{
+								ID:            cID,
+								RoundIndex:    cRoundIdx,
+								ClockDomainID: "root",
+								SpanID:        cSpanID,
+								Source:        ir.CompactionNative,
+								Confidence:    ir.ConfidenceExact,
+								TriggerReason: "context_assembly_compression_triggered",
+							})
+						}
+
+						// Emit ModelRound span(s) BEFORE tool calls so every SpanToolCall appears
+						// strictly after its actual parent SpanModelRound with zero dangling ParentSpanIDs.
+						var toolParentSpanID string
+						var toolRoundIdx int
+						var isEAOrNewRound bool
+
+						if eaEvents, hasEA := eaRoundsByTurn[ev.Turn]; hasEA && len(eaEvents) > 0 {
+							hasPerRound = true
+							isEAOrNewRound = true
+							for _, ea := range eaEvents {
+								appendExplainAnalyzeRound(ea, originTime, hasOrigin, turnSpanID, &rounds, &spans, &models, nextSpanID, &pendingOutB)
+								turnSpanIDByRound[len(rounds)-1] = turnSpanID
+							}
+							if len(rounds) > 0 {
+								toolRoundIdx = len(rounds) - 1
+								toolParentSpanID = rounds[toolRoundIdx].SpanID
+							}
+							if ev.Turn > 0 {
+								turnToRound[ev.Turn] = toolRoundIdx
+							}
+							delete(eaRoundsByTurn, ev.Turn)
+						} else if prevRound, alreadyHasRound := turnToRound[ev.Turn]; !alreadyHasRound || ev.Turn == 0 {
+							isEAOrNewRound = true
+							roundLabel := fmt.Sprintf("Round %d", roundIdx+1)
+							if ev.Model != "" {
+								roundLabel = fmt.Sprintf("Round %d (%s)", roundIdx+1, ev.Model)
+							}
+							rDur := durMs
+							if ev.TotalLLMMs != nil && *ev.TotalLLMMs >= 0 {
+								v := *ev.TotalLLMMs
+								rDur = &v
+							}
+							spans = append(spans, ir.TraceSpan{
+								SpanID:           roundSpanID,
+								ParentSpanID:     turnSpanID,
+								ClockDomainID:    "root",
+								Kind:             ir.SpanModelRound,
+								Label:            roundLabel,
+								RoundIndex:       ir.IntPtr(roundIdx),
+								StartOffsetMs:    startOff,
+								EndOffsetMs:      endOff,
+								DurationMs:       rDur,
+								WallStartISO:     ev.TS,
+								Outcome:          outcome,
+								Usage:            &lanes,
+								TextPreview:      makePreview(ev.AssistantOutput, opts, redactCounts),
+								StartObserved:    startOff != nil,
+								TerminalObserved: true,
+								Conflicted:       conflicted,
+								SourceRef:        ref,
+							})
+							rounds = append(rounds, ir.TraceRound{
+								RoundIndex:               roundIdx,
+								TurnID:                   turnIDStr(ev.Turn),
+								ClockDomainID:            "root",
+								SpanID:                   roundSpanID,
+								Model:                    ev.Model,
+								StartOffsetMs:            startOff,
+								DurationMs:               rDur,
+								WallStartISO:             ev.TS,
+								Usage:                    lanes,
+								ContextOccupancyTokens:   occ,
+								ContextOccupancyBasis:    occBasis,
+								ContextWindowLimitTokens: maxCtx,
+								PrecedingToolOutputBytes: pendingOutB,
+								HadRetry:                 ev.Type == "turn_error",
+							})
+							if ev.Turn > 0 {
+								turnToRound[ev.Turn] = roundIdx
+							}
+							turnSpanIDByRound[roundIdx] = turnSpanID
+							toolRoundIdx = roundIdx
+							toolParentSpanID = roundSpanID
+						} else {
+							toolRoundIdx = prevRound
+							if prevRound >= 0 && prevRound < len(rounds) {
+								toolParentSpanID = rounds[prevRound].SpanID
+							} else {
+								toolParentSpanID = turnSpanID
+							}
+							turnSpanIDByRound[prevRound] = turnSpanID
+						}
+
+						// Build tool call spans strictly AFTER their owning ModelRound span.
 						var turnToolIDs []string
 						var turnToolOutBytes int64
 						for _, tc := range ev.ToolCalls {
@@ -1070,11 +1224,11 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 
 							spans = append(spans, ir.TraceSpan{
 								SpanID:           tSpanID,
-								ParentSpanID:     roundSpanID,
+								ParentSpanID:     toolParentSpanID,
 								ClockDomainID:    "root",
 								Kind:             ir.SpanToolCall,
 								Label:            label,
-								RoundIndex:       ir.IntPtr(roundIdx),
+								RoundIndex:       ir.IntPtr(toolRoundIdx),
 								StartOffsetMs:    nil, // Astra turn journals do not record per-tool start_offset_ms
 								EndOffsetMs:      nil,
 								DurationMs:       tDur,
@@ -1086,6 +1240,15 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							})
 						}
 
+						if len(turnToolIDs) > 0 && toolRoundIdx >= 0 && toolRoundIdx < len(rounds) {
+							rounds[toolRoundIdx].ToolCallSpanIDs = append(rounds[toolRoundIdx].ToolCallSpanIDs, turnToolIDs...)
+						}
+						if isEAOrNewRound {
+							pendingOutB = turnToolOutBytes
+						} else {
+							pendingOutB += turnToolOutBytes
+						}
+
 						if ev.Type == "turn_error" && ev.Error != "" {
 							spans = append(spans, ir.TraceSpan{
 								SpanID:           nextSpanID("err"),
@@ -1093,7 +1256,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 								ClockDomainID:    "root",
 								Kind:             ir.SpanErrorEvent,
 								Label:            "Turn error",
-								RoundIndex:       ir.IntPtr(roundIdx),
+								RoundIndex:       ir.IntPtr(toolRoundIdx),
 								StartOffsetMs:    endOff,
 								EndOffsetMs:      endOff,
 								WallStartISO:     ev.TS,
@@ -1103,74 +1266,6 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 								TerminalObserved: true,
 								SourceRef:        ref,
 							})
-						}
-
-						// Emit turn-level TraceRound unless explicit llm_round or explain_analyze already covers this turn.
-						if eaEvents, hasEA := eaRoundsByTurn[ev.Turn]; hasEA && len(eaEvents) > 0 {
-							hasPerRound = true
-							for _, ea := range eaEvents {
-								appendExplainAnalyzeRound(ea, originTime, hasOrigin, turnSpanID, &rounds, &spans, &models, nextSpanID, &pendingOutB)
-							}
-							if len(rounds) > 0 && len(turnToolIDs) > 0 {
-								rounds[len(rounds)-1].ToolCallSpanIDs = append(rounds[len(rounds)-1].ToolCallSpanIDs, turnToolIDs...)
-							}
-							if ev.Turn > 0 {
-								turnToRound[ev.Turn] = len(rounds) - 1
-							}
-							delete(eaRoundsByTurn, ev.Turn)
-							pendingOutB = turnToolOutBytes
-						} else if _, alreadyHasRound := turnToRound[ev.Turn]; !alreadyHasRound || ev.Turn == 0 {
-							roundLabel := fmt.Sprintf("Round %d", roundIdx+1)
-							if ev.Model != "" {
-								roundLabel = fmt.Sprintf("Round %d (%s)", roundIdx+1, ev.Model)
-							}
-							rDur := durMs
-							if ev.TotalLLMMs != nil && *ev.TotalLLMMs >= 0 {
-								v := *ev.TotalLLMMs
-								rDur = &v
-							}
-							spans = append(spans, ir.TraceSpan{
-								SpanID:           roundSpanID,
-								ParentSpanID:     turnSpanID,
-								ClockDomainID:    "root",
-								Kind:             ir.SpanModelRound,
-								Label:            roundLabel,
-								RoundIndex:       ir.IntPtr(roundIdx),
-								StartOffsetMs:    startOff,
-								EndOffsetMs:      endOff,
-								DurationMs:       rDur,
-								WallStartISO:     ev.TS,
-								Outcome:          outcome,
-								Usage:            &lanes,
-								TextPreview:      makePreview(ev.AssistantOutput, opts, redactCounts),
-								StartObserved:    startOff != nil,
-								TerminalObserved: true,
-								Conflicted:       conflicted,
-								SourceRef:        ref,
-							})
-							rounds = append(rounds, ir.TraceRound{
-								RoundIndex:               roundIdx,
-								TurnID:                   turnIDStr(ev.Turn),
-								ClockDomainID:            "root",
-								SpanID:                   roundSpanID,
-								Model:                    ev.Model,
-								StartOffsetMs:            startOff,
-								DurationMs:               rDur,
-								WallStartISO:             ev.TS,
-								Usage:                    lanes,
-								ContextOccupancyTokens:   occ,
-								ContextOccupancyBasis:    occBasis,
-								ContextWindowLimitTokens: maxCtx,
-								PrecedingToolOutputBytes: pendingOutB,
-								ToolCallSpanIDs:          turnToolIDs,
-								HadRetry:                 ev.Type == "turn_error",
-							})
-							if ev.Turn > 0 {
-								turnToRound[ev.Turn] = roundIdx
-							}
-							pendingOutB = turnToolOutBytes
-						} else {
-							pendingOutB += turnToolOutBytes
 						}
 
 					case "compact", "compaction_retry":
@@ -1186,8 +1281,13 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							cOutcome = ir.OutcomeRetried
 						}
 						cOff := offsetMs(evTime, evTimeOK)
+						cParent := turnSpanIDByRound[rIdx]
+						if cParent == "" {
+							cParent = latestTurnSpanID
+						}
 						spans = append(spans, ir.TraceSpan{
 							SpanID:           cSpanID,
+							ParentSpanID:     cParent,
 							ClockDomainID:    "root",
 							Kind:             ir.SpanCompaction,
 							Label:            "Compaction (" + ev.Type + ")",
@@ -1257,10 +1357,10 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 	for _, cm := range compactions {
 		compactionsByRound[cm.RoundIndex] = true
 	}
-	parseStepEvents(filepath.Join(sessionDir, "step_events.jsonl"), originTime, hasOrigin, turnToRound, len(rounds), &spans, &compactions, compactionsByRound, &compactionSeq, nextSpanID, &integrityIssues)
+	parseStepEvents(filepath.Join(sessionDir, "step_events.jsonl"), originTime, hasOrigin, turnToRound, turnSpanIDByRound, len(rounds), &spans, &compactions, compactionsByRound, &compactionSeq, nextSpanID, &integrityIssues)
 
 	// Join sidecar 2: conversation_log.jsonl (CSL snapshot with seq > 0).
-	parseCSL(filepath.Join(sessionDir, "conversation_log.jsonl"), turnToRound, len(rounds), &spans, &compactions, compactionsByRound, &compactionSeq, nextSpanID, &integrityIssues)
+	parseCSL(filepath.Join(sessionDir, "conversation_log.jsonl"), turnToRound, turnSpanIDByRound, len(rounds), &spans, &compactions, compactionsByRound, &compactionSeq, nextSpanID, &integrityIssues)
 
 	// Keep compaction markers in chronological round order.
 	sort.SliceStable(compactions, func(i, j int) bool {
@@ -1340,11 +1440,15 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 			}
 		}
 	}
-	if startedISO == "" {
-		startedISO = mtime.Format(time.RFC3339)
-	}
 	if updatedISO == "" {
-		updatedISO = mtime.Format(time.RFC3339)
+		if startedISO != "" {
+			updatedISO = startedISO
+		} else {
+			updatedISO = mtime.Format(time.RFC3339)
+		}
+	}
+	if startedISO == "" {
+		startedISO = updatedISO
 	}
 
 	var extentMs *int64
@@ -1456,6 +1560,7 @@ func parseStepEvents(
 	originTime time.Time,
 	hasOrigin bool,
 	turnToRound map[int]int,
+	turnSpanIDByRound map[int]string,
 	roundCount int,
 	spans *[]ir.TraceSpan,
 	compactions *[]ir.CompactionMarker,
@@ -1534,6 +1639,7 @@ func parseStepEvents(
 						}
 						insertSpanChronologicallyByRound(spans, ir.TraceSpan{
 							SpanID:           cSpanID,
+							ParentSpanID:     turnSpanIDByRound[rIdx],
 							ClockDomainID:    "root",
 							Kind:             ir.SpanCompaction,
 							Label:            "CompactionFired (" + reason + ")",
@@ -1572,6 +1678,7 @@ func parseStepEvents(
 func parseCSL(
 	path string,
 	turnToRound map[int]int,
+	turnSpanIDByRound map[int]string,
 	roundCount int,
 	spans *[]ir.TraceSpan,
 	compactions *[]ir.CompactionMarker,
@@ -1626,6 +1733,7 @@ func parseCSL(
 					cID := fmt.Sprintf("astra-comp-%d", *compactionSeq)
 					insertSpanChronologicallyByRound(spans, ir.TraceSpan{
 						SpanID:           cSpanID,
+						ParentSpanID:     turnSpanIDByRound[rIdx],
 						ClockDomainID:    "root",
 						Kind:             ir.SpanCompaction,
 						Label:            fmt.Sprintf("CSL Snapshot Fold (seq=%d)", csl.Seq),

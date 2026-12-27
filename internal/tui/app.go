@@ -19,7 +19,17 @@ const (
 	mouseWheelStep       = 3
 )
 
-// Tab identifies one of the four primary diagnostic views.
+// ViewMode controls the full-screen 2-level Master-Detail navigation:
+// ViewIndex is the default 100%-width session table;
+// ViewDetail is the 100%-width 4-tab diagnostic studio.
+type ViewMode int
+
+const (
+	ViewIndex ViewMode = iota
+	ViewDetail
+)
+
+// Tab identifies one of the four primary diagnostic views inside ViewDetail.
 type Tab int
 
 const (
@@ -71,6 +81,7 @@ type layoutRects struct {
 	inspector        paneRect
 	dividers         []int // exact X columns of vertical hairlines '│'
 	inspectorOverlay bool
+	backRect         tabHitRect // clickable "← 会话" / "← Sessions" in ViewDetail top bar
 	tabs             [4]tabHitRect
 }
 
@@ -110,6 +121,12 @@ type exportDoneMsg struct {
 	err     error
 }
 
+type handoffDoneMsg struct {
+	lines    int
+	redacted bool
+	err      error
+}
+
 type watchStartedMsg struct {
 	seq       int
 	sessionID string
@@ -132,14 +149,16 @@ type Model struct {
 	width  int
 	height int
 
+	viewMode          ViewMode
 	activeTab         Tab
 	focus             FocusArea
-	explorerCollapsed bool
+	explorerCollapsed bool // true by default inside ViewDetail so all 4 tabs enjoy 100% full width
 
 	searchActive bool
 	searchInput  textinput.Model
 	searchQuery  string
 	agentFilter  ir.AgentKind
+	noiseFilter  noiseFilterMode
 
 	sessions         []ir.TraceSessionSummary
 	filtered         []ir.TraceSessionSummary
@@ -157,22 +176,25 @@ type Model struct {
 	redact      bool
 	maskHomeDir bool
 
-	// ECG state.
+	// Tab 1 (Overview + Braille ECG) state.
 	ecgSelectedRoundIdx int
 	ecgLedgerScroll     int
+	ecgScaleWindow      bool
 
-	// Waterfall / Execution Tree state.
+	// Tab 2 (Timeline / Execution Tree) state.
 	waterfallTreeMode  bool
+	waterfallScaleMode waterfallScaleMode
 	waterfallCursor    int
 	waterfallScroll    int
 	waterfallCollapsed map[string]bool
 	selectedSpanID     string
 
-	// Audit state.
-	auditCursor int
-	auditScroll int
+	// Tab 3 (pprof Hotspots + Audit) state.
+	hotspotMetric hotspotMetric
+	auditCursor   int
+	auditScroll   int
 
-	// Diff state.
+	// Tab 4 (Diff) state.
 	pinnedSummaryA *ir.TraceSessionSummary
 	pinnedSessionA *ir.TraceSession
 	diffAlignMode  string
@@ -225,7 +247,7 @@ func NewModelWithRedact(backend Backend, initialAgent ir.AgentKind, redact bool)
 }
 
 // NewModelWithOptions initializes a standalone Bubble Tea Model with full Options
-// (defaulting Lang to "zh" when empty).
+// (defaulting Lang to "zh" when empty) starting in full-screen ViewIndex.
 func NewModelWithOptions(backend Backend, opts Options) Model {
 	lang := normalizeLang(opts.Lang)
 	ti := textinput.New()
@@ -245,8 +267,10 @@ func NewModelWithOptions(backend Backend, opts Options) Model {
 		lang:               lang,
 		width:              120,
 		height:             36,
+		viewMode:           ViewIndex,
 		activeTab:          TabECG,
 		focus:              FocusExplorer,
+		explorerCollapsed:  true,
 		searchInput:        ti,
 		agentFilter:        opts.InitialAgent,
 		loadingSessions:    true,
@@ -324,6 +348,17 @@ func exportHTMLCmd(b Backend, sess *ir.TraceSession, opts adapters.ParseOptions)
 	}
 }
 
+func copyHandoffCmd(exp HandoffExporter, sess *ir.TraceSession, opts adapters.ParseOptions, lang string) tea.Cmd {
+	return func() tea.Msg {
+		lines, err := exp.CopyHandoff(sess, opts, lang)
+		return handoffDoneMsg{
+			lines:    lines,
+			redacted: opts.Redact,
+			err:      err,
+		}
+	}
+}
+
 func startWatchCmd(b Backend, summary ir.TraceSessionSummary, opts adapters.ParseOptions, seq int) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -383,6 +418,10 @@ func (m *Model) setToast(msg string, isErr bool) {
 }
 
 func (m *Model) ensureVisibleFocus() {
+	if m.viewMode == ViewIndex {
+		m.focus = FocusExplorer
+		return
+	}
 	layout := m.computeLayout()
 	switch m.focus {
 	case FocusExplorer:
@@ -433,13 +472,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.sessions = msg.sessions
 		m.applyFilters()
-		if len(m.filtered) == 0 {
-			return m, nil
+		// On ViewIndex: ZERO background parsing storms! Wait for Enter / Click / 1-4 / c.
+		// If user pressed 'R' while inside ViewDetail, refresh the currently viewed session in place.
+		if m.viewMode == ViewDetail && m.currentSummary != nil {
+			for _, s := range m.sessions {
+				if s.ID == m.currentSummary.ID {
+					return m, m.dispatchLoadSession(s, true)
+				}
+			}
 		}
-		// Auto-load first session immediately (0ms) on initial boot, or refresh current on rescan.
-		sel := m.filtered[m.explorerCursor]
-		preserve := m.currentSummary != nil && m.currentSummary.ID == sel.ID
-		return m, m.dispatchLoadSession(sel, preserve)
+		return m, nil
 
 	case loadDebounceMsg:
 		if msg.seq != m.debounceSeq {
@@ -473,7 +515,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Switched to a new session.
-		sCopy := msg.summary
+		sCopy := msg.session.TraceSessionSummary
 		m.currentSummary = &sCopy
 		m.currentSession = msg.session
 		m.updateSessionSummaryInLists(msg.session.TraceSessionSummary)
@@ -485,6 +527,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		m.ecgSelectedRoundIdx = 0
 		m.ecgLedgerScroll = 0
+		m.waterfallScaleMode = ScaleActive
 		m.waterfallCursor = 0
 		m.waterfallScroll = 0
 		m.selectedSpanID = ""
@@ -515,6 +558,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pinnedSessionA = msg.session
 		sCopy := msg.session.TraceSessionSummary
 		m.pinnedSummaryA = &sCopy
+		m.updateSessionSummaryInLists(sCopy)
 		m.refreshDiffIfReady()
 		return m, nil
 
@@ -533,7 +577,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.payloadRef = &refCopy
 		m.payloadWindow = msg.window
 		m.payloadErr = ""
-		// Auto-scroll Inspector so the newly loaded Raw Window is immediately visible.
 		if m.inspectorOpen {
 			span, round := m.resolveInspectedTarget()
 			total := len(m.buildInspectorLines(span, round, m.inspectorContentWidth()))
@@ -550,6 +593,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.setToast(m.tr("已导出离线报告 -> ", "Exported HTML -> ")+msg.outPath, false)
+		return m, nil
+
+	case handoffDoneMsg:
+		if msg.err != nil {
+			m.setToast(m.tr("复制交接简报失败: ", "Copy Handoff failed: ")+msg.err.Error(), true)
+			return m, nil
+		}
+		if msg.redacted {
+			m.setToast(fmt.Sprintf(m.tr("已复制脱敏交接简报到剪贴板 (%d 行)", "Copied redacted Handoff brief to clipboard (%d lines)"), msg.lines), false)
+		} else {
+			m.setToast(fmt.Sprintf(m.tr("已复制交接简报到剪贴板 (%d 行 · 未脱敏)", "Copied unredacted Handoff brief to clipboard (%d lines)"), msg.lines), false)
+		}
 		return m, nil
 
 	case watchStartedMsg:
@@ -614,7 +669,7 @@ func (m *Model) dispatchLoadSession(summary ir.TraceSessionSummary, preserveStat
 	m.cancelInFlightLoad()
 	m.loadSeq++
 	m.loadingSessionID = summary.ID
-	if m.currentSession == nil {
+	if !preserveState {
 		sCopy := summary
 		m.currentSummary = &sCopy
 	}
@@ -624,7 +679,7 @@ func (m *Model) dispatchLoadSession(summary ir.TraceSessionSummary, preserveStat
 }
 
 // scheduleDebouncedLoad cancels any in-flight load and schedules LoadSession after explorerLoadDebounce (120ms)
-// so rapid cursor movement through 1,000+ sessions stays 0ms responsive without redundant parses.
+// when browsing inside the optional ViewDetail quick-switcher rail.
 func (m *Model) scheduleDebouncedLoad(summary ir.TraceSessionSummary) tea.Cmd {
 	if m.backend == nil {
 		return nil
@@ -641,6 +696,47 @@ func (m *Model) scheduleDebouncedLoad(summary ir.TraceSessionSummary) tea.Cmd {
 	return tea.Tick(explorerLoadDebounce, func(time.Time) tea.Msg {
 		return loadDebounceMsg{seq: seq, summary: sCopy}
 	})
+}
+
+func (m *Model) clearToast() {
+	m.toast = ""
+	m.toastIsErr = false
+}
+
+func (m *Model) openSessionInDetail(summary ir.TraceSessionSummary, targetTab *Tab) tea.Cmd {
+	m.clearToast()
+	isDifferent := m.currentSession == nil || m.currentSession.ID != summary.ID
+	m.viewMode = ViewDetail
+	if targetTab != nil {
+		m.activeTab = *targetTab
+	} else if isDifferent {
+		m.activeTab = TabECG
+	}
+	if m.searchActive {
+		m.searchActive = false
+		m.searchInput.Blur()
+	}
+	m.focus = FocusMain
+	if !isDifferent {
+		m.cancelInFlightLoad()
+		m.loadingSessionID = ""
+		m.refreshDiffIfReady()
+		return nil
+	}
+	// Clear stale session from another ID so ViewDetail shows crisp inline loading for this session.
+	m.currentSession = nil
+	sCopy := summary
+	m.currentSummary = &sCopy
+	m.inspectorOpen = false
+	return m.dispatchLoadSession(summary, false)
+}
+
+func (m *Model) returnToIndex() {
+	m.clearToast()
+	m.viewMode = ViewIndex
+	m.inspectorOpen = false
+	m.payloadLoading = false
+	m.focus = FocusExplorer
 }
 
 func (m *Model) applyInPlaceSessionUpdate(updated *ir.TraceSession) {
@@ -681,8 +777,9 @@ func (m *Model) applyInPlaceSessionUpdate(updated *ir.TraceSession) {
 
 	m.syncWaterfallCursorBySpanID(prevSpanID)
 
-	if len(updated.Findings) > 0 {
-		m.auditCursor = clampInt(m.auditCursor, 0, len(updated.Findings)-1)
+	doc := m.buildAuditDoc(updated, m.mainContentWidth())
+	if len(doc.items) > 0 {
+		m.auditCursor = clampInt(m.auditCursor, 0, len(doc.items)-1)
 	} else {
 		m.auditCursor = 0
 	}
@@ -720,14 +817,14 @@ func (m *Model) refreshDiffIfReady() {
 	m.diffReport = m.backend.CompareSessions(m.pinnedSessionA, m.currentSession, m.diffAlignMode)
 }
 
-// computeLayout is the single source of truth for both rendering and mouse hit-testing.
+// computeLayout is the single source of truth for ViewDetail rendering and mouse hit-testing.
 // Vertical grid:
 //
-//	Row 0: TopBar
-//	Row 1: KPI Strip
-//	Row 2: Full-width subtle hairline '─' (with '┬' at divider columns)
-//	Rows 3 .. h-3: Frameless body panes separated by 1-col vertical hairlines '│'
-//	Row h-2: Full-width subtle hairline '─' (with '┴' at divider columns)
+//	Row 0: TopBar ("← 会话 │ ● 1 概览  2 时间轴  3 热点  4 对比" + status)
+//	Row 1: Full-width KPI Strip
+//	Row 2: Full-width subtle hairline '─' (with '┬' ONLY at visible vertical dividers)
+//	Rows 3 .. h-3: Pure 100% full-screen Main canvas (plus optional '[' rail on >=140 cols & Inspector split)
+//	Row h-2: Full-width subtle hairline '─' (with '┴' ONLY at visible vertical dividers)
 //	Row h-1: Minimalist footer hint / toast
 func (m Model) computeLayout() layoutRects {
 	w := maxInt(20, m.width)
@@ -742,27 +839,20 @@ func (m Model) computeLayout() layoutRects {
 		bodyH:  bodyH,
 	}
 
-	// Measure exact visible tab bounds on Y=0.
-	_, _, l.tabs = m.topBarLayout(w)
+	_, _, l.backRect, l.tabs = m.topBarLayout(w)
 
-	// Automatically hide Explorer temporarily when Inspector opens on < 136 cols
-	// so Main + Inspector each get generous breathing width instead of squishing.
-	explorerVisible := !m.explorerCollapsed && w >= 60
-	if m.inspectorOpen && w < 136 {
-		explorerVisible = false
-	}
+	// Inside ViewDetail, default is pure 100% full-screen (m.explorerCollapsed == true).
+	// Pressing '[' on wide terminals (>= 140 cols) toggles an optional left quick-switcher rail.
+	explorerVisible := !m.explorerCollapsed && w >= 140
 
 	explorerW := 0
 	if explorerVisible {
-		switch {
-		case w < 96:
-			explorerW = 24
-		case w < 140:
-			explorerW = 30
-		default:
+		if m.inspectorOpen && w < 164 {
 			explorerW = 32
+		} else {
+			explorerW = 34
 		}
-		if w-explorerW-1 < 24 {
+		if w-explorerW-1 < 48 {
 			explorerVisible = false
 			explorerW = 0
 		}
@@ -785,7 +875,6 @@ func (m Model) computeLayout() layoutRects {
 
 	if m.inspectorOpen {
 		if w < 96 {
-			// Overlay mode on narrow terminals (< 96 cols).
 			l.inspectorOverlay = true
 			l.inspector = paneRect{
 				x0:      remX,
@@ -795,7 +884,7 @@ func (m Model) computeLayout() layoutRects {
 				visible: true,
 			}
 		} else {
-			inspW := clampInt((remW-1)*44/100, 38, 64)
+			inspW := clampInt((remW-1)*42/100, 38, 66)
 			tabW := remW - 1 - inspW
 			if tabW < 30 {
 				l.inspectorOverlay = true
@@ -846,10 +935,6 @@ func (m Model) bodyPaneHeight() int {
 	return m.computeLayout().bodyH
 }
 
-func (m Model) bodyInnerHeight() int {
-	return maxInt(1, m.computeLayout().bodyH-2)
-}
-
 func (m Model) mainContentWidth() int {
 	l := m.computeLayout()
 	if l.main.visible {
@@ -874,9 +959,11 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	layout := m.computeLayout()
+	if m.viewMode == ViewIndex {
+		return m.handleIndexMouse(msg)
+	}
 
-	// Hover-aware mouse wheel: scrolls whichever pane the mouse is hovering over by 3 items/lines!
+	layout := m.computeLayout()
 	switch msg.Button {
 	case tea.MouseButtonWheelUp:
 		return m.handleMouseWheel(layout, msg.X, msg.Y, -mouseWheelStep)
@@ -887,6 +974,29 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.handleMouseLeftClick(layout, msg.X, msg.Y)
+	}
+	return m, nil
+}
+
+func (m Model) handleIndexMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	geom := m.computeIndexLayout()
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		return m.moveIndexCursor(-mouseWheelStep), nil
+	case tea.MouseButtonWheelDown:
+		return m.moveIndexCursor(mouseWheelStep), nil
+	case tea.MouseButtonLeft:
+		if msg.Action != tea.MouseActionPress {
+			return m, nil
+		}
+		if msg.Y >= geom.tableStartY && msg.Y < geom.tableStartY+geom.tableRows && len(m.filtered) > 0 {
+			m.clampExplorerScrollForVisible(geom.tableRows)
+			idx := m.explorerScroll + (msg.Y - geom.tableStartY)
+			if idx >= 0 && idx < len(m.filtered) {
+				m.explorerCursor = idx
+				return m, m.openSessionInDetail(m.filtered[idx], nil)
+			}
+		}
 	}
 	return m, nil
 }
@@ -907,8 +1017,12 @@ func (m Model) handleMouseWheel(layout layoutRects, x, y, delta int) (tea.Model,
 }
 
 func (m Model) handleMouseLeftClick(layout layoutRects, x, y int) (tea.Model, tea.Cmd) {
-	// 1. Click Top Bar tabs (Y == 0) using exact measured display-width bounds.
+	// 1. Click Top Bar (Y == 0): "← 会话" returns to ViewIndex; tabs switch ViewDetail tab.
 	if y == 0 {
+		if layout.backRect.x1 > layout.backRect.x0 && x >= layout.backRect.x0 && x < layout.backRect.x1 {
+			m.returnToIndex()
+			return m, nil
+		}
 		for _, tr := range layout.tabs {
 			if tr.x1 > tr.x0 && x >= tr.x0 && x < tr.x1 {
 				return m.switchTab(tr.tab)
@@ -917,7 +1031,7 @@ func (m Model) handleMouseLeftClick(layout layoutRects, x, y int) (tea.Model, te
 		return m, nil
 	}
 
-	// 2. Click Explorer pane -> focus Explorer, select clicked session row, load IMMEDIATELY (0ms)!
+	// 2. Click optional quick-switcher Explorer rail -> select & load immediately (0ms).
 	if layout.explorer.contains(x, y) {
 		m.focus = FocusExplorer
 		if m.searchActive {
@@ -964,7 +1078,7 @@ func (m Model) handleMouseLeftClick(layout layoutRects, x, y int) (tea.Model, te
 			if len(rows) > 0 && innerY >= waterfallHeaderLines {
 				m.clampWaterfallScroll(rows, paneH)
 				rowIdx := m.waterfallScroll + (innerY - waterfallHeaderLines)
-				if rowIdx >= 0 && rowIdx < len(rows) && !rows[rowIdx].isHeader {
+				if rowIdx >= 0 && rowIdx < len(rows) && rows[rowIdx].isSelectable() {
 					clickedID := rows[rowIdx].span.SpanID
 					if rowIdx == m.waterfallCursor && m.selectedSpanID == clickedID {
 						m.openInspectorTarget(clickedID, rows[rowIdx].span.RoundIndex)
@@ -981,12 +1095,12 @@ func (m Model) handleMouseLeftClick(layout layoutRects, x, y int) (tea.Model, te
 				maxScroll := maxInt(0, len(doc.lines)-availH)
 				m.auditScroll = clampInt(m.auditScroll, 0, maxScroll)
 				vLine := m.auditScroll + (innerY - auditHeaderLines)
-				for _, fr := range doc.findingRanges {
-					if vLine >= fr.startLine && vLine < fr.endLine {
-						if fr.findingIdx == m.auditCursor {
-							m.jumpFromSelectedAuditFinding()
+				for _, item := range doc.items {
+					if vLine >= item.startLine && vLine < item.endLine {
+						if item.itemIdx == m.auditCursor {
+							m.jumpFromSelectedAuditItem(doc)
 						} else {
-							m.auditCursor = fr.findingIdx
+							m.auditCursor = item.itemIdx
 						}
 						break
 					}
@@ -994,16 +1108,16 @@ func (m Model) handleMouseLeftClick(layout layoutRects, x, y int) (tea.Model, te
 			}
 		case TabECG:
 			geom := m.computeECGPlotGeom(m.currentSession, contentW, paneH)
-			if geom.hasChart && innerY >= geom.pinRowY && innerY <= geom.axisRowY && innerX >= geom.yAxisW {
+			if geom.hasChart && innerY >= geom.pinRowY && innerY <= geom.axisRowY && innerX >= geom.yAxisW && geom.colW > 0 {
 				col := (innerX - geom.yAxisW) / geom.colW
-				roundIdx := geom.startIdx + col
-				if roundIdx >= geom.startIdx && roundIdx < geom.endIdx {
-					if roundIdx == m.ecgSelectedRoundIdx {
-						r := m.currentSession.Rounds[roundIdx]
+				if col >= 0 && col < len(geom.buckets) {
+					b := geom.buckets[col]
+					if m.ecgSelectedRoundIdx >= b.startIdx && m.ecgSelectedRoundIdx < b.endIdx {
+						r := m.currentSession.Rounds[m.ecgSelectedRoundIdx]
 						rn := r.RoundIndex
 						m.openInspectorTarget(r.SpanID, &rn)
 					} else {
-						m.ecgSelectedRoundIdx = roundIdx
+						m.ecgSelectedRoundIdx = b.peakIdx
 					}
 				}
 			}
@@ -1054,6 +1168,10 @@ func (m *Model) scrollMain(delta int, isPageOrWheel bool) {
 }
 
 func (m Model) scrollActive(delta int, isPageOrWheel bool) (tea.Model, tea.Cmd) {
+	m.clearToast()
+	if m.viewMode == ViewIndex {
+		return m.moveIndexCursor(delta), nil
+	}
 	layout := m.computeLayout()
 	if m.focus == FocusInspector && layout.inspector.visible {
 		m.scrollInspector(delta)
@@ -1067,6 +1185,20 @@ func (m Model) scrollActive(delta int, isPageOrWheel bool) (tea.Model, tea.Cmd) 
 }
 
 func (m Model) jumpActiveEdge(toBottom bool) (tea.Model, tea.Cmd) {
+	m.clearToast()
+	if m.viewMode == ViewIndex {
+		if len(m.filtered) == 0 {
+			return m, nil
+		}
+		if toBottom {
+			m.explorerCursor = len(m.filtered) - 1
+		} else {
+			m.explorerCursor = 0
+		}
+		m.clampExplorerScrollForVisible(m.computeIndexLayout().tableRows)
+		return m, nil
+	}
+
 	layout := m.computeLayout()
 	paneH := m.bodyPaneHeight()
 	contentW := m.mainContentWidth()
@@ -1125,12 +1257,25 @@ func (m Model) jumpActiveEdge(toBottom bool) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) halfPageStep() int {
+	if m.viewMode == ViewIndex {
+		return maxInt(3, m.computeIndexLayout().tableRows/2)
+	}
 	layout := m.computeLayout()
 	paneH := m.bodyPaneHeight()
 	if m.focus == FocusExplorer && layout.explorer.visible {
 		return maxInt(2, m.explorerVisibleItems(paneH)/2)
 	}
 	return maxInt(4, (paneH-2)/2)
+}
+
+// moveIndexCursor moves the ViewIndex cursor at 0ms with ZERO background parsing storms!
+func (m Model) moveIndexCursor(delta int) Model {
+	if len(m.filtered) == 0 {
+		return m
+	}
+	m.explorerCursor = clampInt(m.explorerCursor+delta, 0, len(m.filtered)-1)
+	m.clampExplorerScrollForVisible(m.computeIndexLayout().tableRows)
+	return m
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1151,7 +1296,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Active fuzzy search input handling.
+	// Active fuzzy search input handling (works inline in ViewIndex FilterBar AND ViewDetail '[' rail).
 	if m.searchActive {
 		switch key {
 		case "esc":
@@ -1160,22 +1305,37 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.searchInput.SetValue("")
 			m.searchQuery = ""
 			m.applyFilters()
-			return m, m.maybeLoadSelectedExplorerSession()
+			m.clampExplorerScrollForVisible(m.activeIndexVisibleRows())
+			if m.viewMode == ViewDetail {
+				return m, m.maybeLoadSelectedExplorerSession()
+			}
+			return m, nil
 		case "enter":
 			m.searchActive = false
 			m.searchInput.Blur()
 			m.searchQuery = m.searchInput.Value()
 			m.applyFilters()
-			return m, m.maybeLoadSelectedExplorerSession()
+			m.clampExplorerScrollForVisible(m.activeIndexVisibleRows())
+			if m.viewMode == ViewDetail {
+				return m, m.maybeLoadSelectedExplorerSession()
+			}
+			return m, nil
 		case "up", "ctrl+p":
+			if m.viewMode == ViewIndex {
+				return m.moveIndexCursor(-1), nil
+			}
 			return m.moveExplorerCursor(-1, true)
 		case "down", "ctrl+n":
+			if m.viewMode == ViewIndex {
+				return m.moveIndexCursor(1), nil
+			}
 			return m.moveExplorerCursor(1, true)
 		default:
 			var cmd tea.Cmd
 			m.searchInput, cmd = m.searchInput.Update(msg)
 			m.searchQuery = m.searchInput.Value()
 			m.applyFilters()
+			m.clampExplorerScrollForVisible(m.activeIndexVisibleRows())
 			return m, cmd
 		}
 	}
@@ -1202,23 +1362,32 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case "esc":
-		// Layered back-out: Inspector -> Search -> FocusMain -> FocusExplorer -> Clear Toast.
-		if m.inspectorOpen {
-			m.inspectorOpen = false
-			m.payloadLoading = false
-			m.focus = FocusMain
-			m.ensureVisibleFocus()
+	case "backspace":
+		if m.viewMode == ViewDetail {
+			m.returnToIndex()
 			return m, nil
 		}
+		return m, nil
+
+	case "esc":
+		if m.viewMode == ViewDetail {
+			// Layered back-out inside ViewDetail: Inspector -> return smoothly to ViewIndex!
+			if m.inspectorOpen {
+				m.inspectorOpen = false
+				m.payloadLoading = false
+				m.focus = FocusMain
+				m.ensureVisibleFocus()
+				return m, nil
+			}
+			m.returnToIndex()
+			return m, nil
+		}
+		// Inside ViewIndex: clear search filter -> clear toast.
 		if m.searchQuery != "" {
 			m.searchQuery = ""
 			m.searchInput.SetValue("")
 			m.applyFilters()
-			return m, m.maybeLoadSelectedExplorerSession()
-		}
-		if m.focus == FocusMain && m.computeLayout().explorer.visible {
-			m.focus = FocusExplorer
+			m.clampExplorerScrollForVisible(m.computeIndexLayout().tableRows)
 			return m, nil
 		}
 		m.toast = ""
@@ -1234,9 +1403,15 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.switchTab(TabDiff)
 
 	case "[":
-		// When Inspector is focused, '[' steps to previous span/round without closing Inspector.
+		if m.viewMode == ViewIndex {
+			return m, nil
+		}
 		if m.inspectorOpen && m.focus == FocusInspector {
 			m.stepInspector(-1)
+			return m, nil
+		}
+		if m.width < 140 {
+			m.setToast(m.tr("窄屏默认全屏视图 — 按 Esc 返回完整会话列表", "Full-screen canvas on <140 cols — press Esc for Sessions"), false)
 			return m, nil
 		}
 		m.explorerCollapsed = !m.explorerCollapsed
@@ -1246,40 +1421,51 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "]":
-		if m.inspectorOpen && m.focus == FocusInspector {
+		if m.viewMode == ViewDetail && m.inspectorOpen && m.focus == FocusInspector {
 			m.stepInspector(1)
 			return m, nil
 		}
 		return m, nil
 
 	case "n":
-		if m.inspectorOpen {
+		if m.viewMode == ViewDetail && m.inspectorOpen {
 			m.stepInspector(1)
 			return m, nil
 		}
 		return m, nil
 
 	case "p":
-		if m.inspectorOpen {
+		if m.viewMode == ViewDetail && m.inspectorOpen {
 			m.stepInspector(-1)
 			return m, nil
 		}
 		return m, nil
 
 	case "tab":
-		m.cycleFocus(1)
+		if m.viewMode == ViewDetail {
+			m.cycleFocus(1)
+		}
 		return m, nil
 
 	case "shift+tab":
-		m.cycleFocus(-1)
+		if m.viewMode == ViewDetail {
+			m.cycleFocus(-1)
+		}
 		return m, nil
 
 	case "/":
-		if m.inspectorOpen && m.width < 136 {
-			m.inspectorOpen = false
+		if m.viewMode == ViewIndex {
+			m.searchActive = true
+			m.searchInput.SetValue(m.searchQuery)
+			m.searchInput.Focus()
+			return m, textinput.Blink
 		}
-		m.explorerCollapsed = false
-		m.focus = FocusExplorer
+		// In ViewDetail: open search in quick-switcher rail if wide, or pop to ViewIndex search!
+		if m.width >= 140 && !m.explorerCollapsed {
+			m.focus = FocusExplorer
+		} else {
+			m.returnToIndex()
+		}
 		m.searchActive = true
 		m.searchInput.SetValue(m.searchQuery)
 		m.searchInput.Focus()
@@ -1288,12 +1474,61 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "a":
 		m.agentFilter = nextAgentFilter(m.agentFilter)
 		m.applyFilters()
+		m.clampExplorerScrollForVisible(m.activeIndexVisibleRows())
 		label := m.tr("全部", "ALL")
 		if m.agentFilter != "" {
 			label = m.agentFilter.DisplayName()
 		}
 		m.setToast(m.tr("代理筛选: ", "Agent filter: ")+label, false)
-		return m, m.maybeLoadSelectedExplorerSession()
+		if m.viewMode == ViewDetail && !m.explorerCollapsed {
+			return m, m.maybeLoadSelectedExplorerSession()
+		}
+		return m, nil
+
+	case "f":
+		m.noiseFilter = nextNoiseFilter(m.noiseFilter)
+		m.applyFilters()
+		m.clampExplorerScrollForVisible(m.activeIndexVisibleRows())
+		lbl := m.noiseFilter.label(m.isZH())
+		m.setToast(fmt.Sprintf("%s%s (%d/%d)", m.tr("会话筛选: ", "Session filter: "), lbl, len(m.filtered), len(m.sessions)), false)
+		if m.viewMode == ViewDetail && !m.explorerCollapsed {
+			return m, m.maybeLoadSelectedExplorerSession()
+		}
+		return m, nil
+
+	case "s":
+		if m.viewMode == ViewDetail && m.activeTab == TabECG {
+			m.ecgScaleWindow = !m.ecgScaleWindow
+			if m.ecgScaleWindow {
+				m.setToast(m.tr("心电图 Y 轴: 窗口上限", "ECG Y-axis: window limit"), false)
+			} else {
+				m.setToast(m.tr("心电图 Y 轴: 自适应", "ECG Y-axis: adaptive"), false)
+			}
+		}
+		return m, nil
+
+	case "m":
+		if m.viewMode == ViewDetail && m.activeTab == TabAudit {
+			m.hotspotMetric = nextHotspotMetric(m.hotspotMetric)
+			m.auditCursor = 0
+			m.auditScroll = 0
+			m.setToast(m.tr("热点排序: ", "Hotspots metric: ")+m.hotspotMetric.label(m.isZH()), false)
+		}
+		return m, nil
+
+	case "z":
+		if m.viewMode == ViewDetail && m.activeTab == TabWaterfall {
+			prevID := m.selectedSpanID
+			if m.waterfallTreeMode {
+				m.waterfallTreeMode = false
+			}
+			m.waterfallScaleMode = nextWaterfallScaleMode(m.waterfallScaleMode)
+			m.syncWaterfallCursorBySpanID(prevID)
+			rows := m.buildWaterfallRows(m.currentSession)
+			m.clampWaterfallScroll(rows, m.bodyPaneHeight())
+			m.setToast(m.tr("时间轴比例: ", "Timeline scale: ")+m.waterfallScaleMode.label(m.isZH()), false)
+		}
+		return m, nil
 
 	case "R":
 		if m.backend == nil {
@@ -1306,12 +1541,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "r":
 		m.redact = !m.redact
 		if m.redact {
-			m.setToast(m.tr("脱敏已开启 — 正在刷新会话", "Redaction ON — refreshing session"), false)
+			m.setToast(m.tr("脱敏已开启", "Redaction ON"), false)
 		} else {
-			m.setToast(m.tr("脱敏已关闭 — 正在刷新会话", "Redaction OFF — refreshing session"), false)
+			m.setToast(m.tr("脱敏已关闭", "Redaction OFF"), false)
 		}
 		var cmds []tea.Cmd
-		if m.currentSummary != nil && m.backend != nil {
+		if m.currentSummary != nil && m.currentSession != nil && m.backend != nil {
 			cmds = append(cmds, m.dispatchLoadSession(*m.currentSummary, true))
 		}
 		if m.pinnedSummaryA != nil && m.backend != nil && (m.currentSummary == nil || m.pinnedSummaryA.ID != m.currentSummary.ID) {
@@ -1334,23 +1569,33 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setToast(m.tr("已停止实时跟踪", "Live Watch stopped"), false)
 			return m, nil
 		}
-		if m.currentSummary == nil || m.backend == nil {
+		var target *ir.TraceSessionSummary
+		if m.viewMode == ViewDetail && m.currentSummary != nil {
+			target = m.currentSummary
+		} else if len(m.filtered) > 0 {
+			s := m.filtered[clampInt(m.explorerCursor, 0, len(m.filtered)-1)]
+			target = &s
+		}
+		if target == nil || m.backend == nil {
 			m.setToast(m.tr("请先选中一个会话再开启实时跟踪", "Select a session before starting Live Watch"), true)
 			return m, nil
 		}
 		m.watchSeq++
 		m.watchActive = true
 		m.watchState = "active"
-		m.watchSessionID = m.currentSummary.ID
-		return m, startWatchCmd(m.backend, *m.currentSummary, m.parseOptions(), m.watchSeq)
+		m.watchSessionID = target.ID
+		return m, startWatchCmd(m.backend, *target, m.parseOptions(), m.watchSeq)
 
 	case "e":
 		if m.currentSession == nil || m.backend == nil {
-			m.setToast(m.tr("当前没有已加载的会话可导出", "No loaded session to export"), true)
+			m.setToast(m.tr("请先打开一个会话再导出 HTML 报告", "Open a session before exporting HTML"), true)
 			return m, nil
 		}
 		m.setToast(m.tr("正在导出离线 HTML 报告…", "Exporting offline HTML snapshot…"), false)
 		return m, exportHTMLCmd(m.backend, m.currentSession, m.parseOptions())
+
+	case "x":
+		return m.handleCopyHandoff()
 
 	case "c":
 		return m.handlePinOrDiff(false)
@@ -1359,13 +1604,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handlePinOrDiff(true)
 
 	case "t":
-		if m.activeTab == TabWaterfall {
+		if m.viewMode == ViewDetail && m.activeTab == TabWaterfall {
+			m.clearToast()
 			prevID := m.selectedSpanID
 			m.waterfallTreeMode = !m.waterfallTreeMode
 			m.syncWaterfallCursorBySpanID(prevID)
 			return m, nil
 		}
-		if m.activeTab == TabDiff {
+		if m.viewMode == ViewDetail && m.activeTab == TabDiff {
 			if m.diffAlignMode == "round" {
 				m.diffAlignMode = "progress"
 			} else {
@@ -1378,6 +1624,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "i":
+		if m.viewMode == ViewIndex {
+			return m.handleEnter()
+		}
 		if m.inspectorOpen {
 			m.inspectorOpen = false
 			m.focus = FocusMain
@@ -1391,7 +1640,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleEnter()
 
 	case "L":
-		return m.handleLoadRawPayload()
+		if m.viewMode == ViewDetail {
+			return m.handleLoadRawPayload()
+		}
+		return m, nil
 
 	case "j", "down":
 		return m.scrollActive(1, false)
@@ -1421,7 +1673,37 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) handleCopyHandoff() (tea.Model, tea.Cmd) {
+	if m.backend == nil {
+		return m, nil
+	}
+	if m.currentSession == nil {
+		m.setToast(m.tr("请先按 Enter 打开会话后再复制交接简报", "Open a session before copying a Handoff brief"), false)
+		return m, nil
+	}
+	exp, ok := m.backend.(HandoffExporter)
+	if !ok {
+		m.setToast(m.tr("当前后端未启用剪贴板交接简报导出", "Clipboard Handoff export not enabled on this backend"), false)
+		return m, nil
+	}
+	return m, copyHandoffCmd(exp, m.currentSession, m.parseOptions(), m.lang)
+}
+
 func (m Model) switchTab(tab Tab) (tea.Model, tea.Cmd) {
+	m.clearToast()
+	// Pressing 1/2/3/4 while on ViewIndex immediately loads the highlighted session and enters ViewDetail on that tab!
+	if m.viewMode == ViewIndex {
+		if len(m.filtered) == 0 {
+			m.activeTab = tab
+			m.viewMode = ViewDetail
+			m.focus = FocusMain
+			return m, nil
+		}
+		sel := m.filtered[clampInt(m.explorerCursor, 0, len(m.filtered)-1)]
+		tCopy := tab
+		return m, m.openSessionInDetail(sel, &tCopy)
+	}
+
 	m.activeTab = tab
 	if m.inspectorOpen && m.isInspectorOverlay() {
 		m.inspectorOpen = false
@@ -1464,8 +1746,7 @@ func (m *Model) cycleFocus(dir int) {
 	m.focus = order[next]
 }
 
-// moveExplorerCursor updates Explorer cursor immediately (0ms UI feedback!) and
-// schedules a 120ms debounced LoadSession when debounced==true (or loads immediately when false).
+// moveExplorerCursor moves cursor in the optional ViewDetail quick-switcher rail with 120ms debounce.
 func (m Model) moveExplorerCursor(delta int, debounced bool) (tea.Model, tea.Cmd) {
 	if len(m.filtered) == 0 {
 		return m, nil
@@ -1503,6 +1784,14 @@ func (m *Model) maybeLoadSelectedExplorerSession() tea.Cmd {
 }
 
 func (m Model) handleHorizontal(dir int) (tea.Model, tea.Cmd) {
+	m.clearToast()
+	if m.viewMode == ViewIndex {
+		if dir > 0 {
+			return m.handleEnter()
+		}
+		return m, nil
+	}
+
 	layout := m.computeLayout()
 
 	if m.focus == FocusExplorer {
@@ -1526,7 +1815,6 @@ func (m Model) handleHorizontal(dir int) (tea.Model, tea.Cmd) {
 				m.ecgSelectedRoundIdx--
 				return m, nil
 			}
-			// At round 0, h/← smoothly returns focus to Explorer.
 			if layout.explorer.visible {
 				m.focus = FocusExplorer
 			}
@@ -1585,7 +1873,6 @@ func (m *Model) stepInspector(dir int) {
 		return
 	}
 
-	// Waterfall / Audit / general span stepping.
 	rows := m.buildWaterfallRows(m.currentSession)
 	if len(rows) > 0 {
 		m.moveWaterfallCursor(dir)
@@ -1607,6 +1894,56 @@ func (m *Model) stepInspector(dir int) {
 }
 
 func (m Model) handlePinOrDiff(forceRepin bool) (tea.Model, tea.Cmd) {
+	if m.viewMode == ViewIndex {
+		if len(m.filtered) == 0 {
+			m.setToast(m.tr("当前没有可固定用于对比的会话", "No session available to pin for Diff"), true)
+			return m, nil
+		}
+		sel := m.filtered[clampInt(m.explorerCursor, 0, len(m.filtered)-1)]
+		if forceRepin || m.pinnedSummaryA == nil {
+			sCopy := sel
+			m.pinnedSummaryA = &sCopy
+			m.diffReport = nil
+			var cmd tea.Cmd
+			if m.currentSession != nil && m.currentSession.ID == sel.ID {
+				m.pinnedSessionA = m.currentSession
+			} else {
+				m.pinnedSessionA = nil
+				if m.backend != nil {
+					cmd = loadPinnedACmd(m.backend, sel, m.parseOptions())
+				}
+			}
+			m.setToast(m.tr(
+				"已固定基线 [A] "+sessionDisplayTitle(sCopy)+" — 高亮目标会话再按 c 立即对比",
+				"Pinned [A] "+sessionDisplayTitle(sCopy)+" — highlight target B and press c to compare",
+			), false)
+			return m, cmd
+		}
+		if m.pinnedSummaryA.ID == sel.ID {
+			m.pinnedSummaryA = nil
+			m.pinnedSessionA = nil
+			m.diffReport = nil
+			m.setToast(m.tr("已清除对比基线 [A]", "Cleared Diff baseline [A]"), false)
+			return m, nil
+		}
+		// Second distinct session pressed with 'c' directly from ViewIndex -> jump straight into full-screen 4 对比!
+		tabDiff := TabDiff
+		m.diffScroll = 0
+		var cmds []tea.Cmd
+		if m.pinnedSessionA == nil && m.backend != nil {
+			cmds = append(cmds, loadPinnedACmd(m.backend, *m.pinnedSummaryA, m.parseOptions()))
+		}
+		if loadCmd := m.openSessionInDetail(sel, &tabDiff); loadCmd != nil {
+			cmds = append(cmds, loadCmd)
+		}
+		m.setToast(m.tr(
+			"正在对比 A vs B ("+alignModeLabel(m.diffAlignMode, true)+")",
+			"Comparing A vs B ("+m.diffAlignMode+")",
+		), false)
+		return m, tea.Batch(cmds...)
+	}
+
+	// Inside ViewDetail.
 	if m.currentSession == nil {
 		m.setToast(m.tr("当前没有可固定用于对比的会话", "No session loaded to pin for Diff"), true)
 		return m, nil
@@ -1616,14 +1953,10 @@ func (m Model) handlePinOrDiff(forceRepin bool) (tea.Model, tea.Cmd) {
 		m.pinnedSummaryA = &sCopy
 		m.pinnedSessionA = m.currentSession
 		m.diffReport = nil
-		if m.inspectorOpen && m.width < 136 {
-			m.inspectorOpen = false
-		}
-		m.explorerCollapsed = false
-		m.focus = FocusExplorer
+		m.returnToIndex()
 		m.setToast(m.tr(
-			"已固定基线 A "+sessionDisplayTitle(sCopy)+" — 用 j/k 选择 B，再按 4 或 c 对比",
-			"Pinned A "+sessionDisplayTitle(sCopy)+" — pick B with j/k, then press 4 or c",
+			"已固定基线 [A] "+sessionDisplayTitle(sCopy)+" — 选择目标会话 B 按 c 立即对比",
+			"Pinned [A] "+sessionDisplayTitle(sCopy)+" — select session B and press c to compare",
 		), false)
 		return m, nil
 	}
@@ -1632,21 +1965,16 @@ func (m Model) handlePinOrDiff(forceRepin bool) (tea.Model, tea.Cmd) {
 			m.pinnedSummaryA = nil
 			m.pinnedSessionA = nil
 			m.diffReport = nil
-			m.setToast(m.tr("已清除对比基线 A", "Cleared Diff baseline A"), false)
+			m.setToast(m.tr("已清除对比基线 [A]", "Cleared Diff baseline [A]"), false)
 			return m, nil
 		}
-		if m.inspectorOpen && m.width < 136 {
-			m.inspectorOpen = false
-		}
-		m.explorerCollapsed = false
-		m.focus = FocusExplorer
+		m.returnToIndex()
 		m.setToast(m.tr(
-			"已固定基线 A — 请在列表选择另一个会话 B，再按 4 对比",
-			"Baseline A already pinned — pick session B with j/k, then press 4",
+			"已固定基线 [A] — 请选择另一个会话 B 按 c 对比",
+			"Baseline [A] already pinned — pick session B and press c to compare",
 		), false)
 		return m, nil
 	}
-	// Baseline A is pinned and current session is a different session B: open Diff immediately!
 	m.activeTab = TabDiff
 	m.focus = FocusMain
 	m.diffScroll = 0
@@ -1659,6 +1987,14 @@ func (m Model) handlePinOrDiff(forceRepin bool) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleEnter() (tea.Model, tea.Cmd) {
+	if m.viewMode == ViewIndex {
+		if len(m.filtered) == 0 {
+			return m, nil
+		}
+		sel := m.filtered[clampInt(m.explorerCursor, 0, len(m.filtered)-1)]
+		return m, m.openSessionInDetail(sel, nil)
+	}
+
 	if m.focus == FocusExplorer {
 		if len(m.filtered) == 0 {
 			return m, nil
@@ -1666,7 +2002,6 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 		sel := m.filtered[m.explorerCursor]
 		m.focus = FocusMain
 		if m.currentSession == nil || m.currentSession.ID != sel.ID {
-			// Load immediately at 0ms, canceling any pending 120ms debounce.
 			return m, m.dispatchLoadSession(sel, false)
 		}
 		m.cancelInFlightLoad()
@@ -1674,8 +2009,9 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.activeTab == TabAudit {
-		m.jumpFromSelectedAuditFinding()
+	if m.activeTab == TabAudit && m.currentSession != nil {
+		doc := m.buildAuditDoc(m.currentSession, m.mainContentWidth())
+		m.jumpFromSelectedAuditItem(doc)
 		return m, nil
 	}
 
@@ -1683,50 +2019,77 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) jumpFromSelectedAuditFinding() {
+// jumpFromSelectedAuditItem jumps from either a pprof Hotspot row OR a DiagnosticFinding row
+// straight to its sample/offending span in Tab 2 (时间轴) and opens the Inspector!
+func (m *Model) jumpFromSelectedAuditItem(doc auditDoc) {
 	if m.currentSession == nil {
 		return
 	}
-	findings := sortedFindings(m.currentSession.Findings)
-	if len(findings) == 0 {
+	if len(doc.items) == 0 {
 		m.openInspectorForCurrentContext()
 		return
 	}
-	m.auditCursor = clampInt(m.auditCursor, 0, len(findings)-1)
-	f := findings[m.auditCursor]
+	idx := clampInt(m.auditCursor, 0, len(doc.items)-1)
+	item := doc.items[idx]
 
-	targetSpanID := ""
-	var targetRoundIdx *int
-	if len(f.EvidenceSpanIDs) > 0 {
-		targetSpanID = f.EvidenceSpanIDs[0]
-	}
-	if len(f.EvidenceRoundIndices) > 0 {
-		rIdx := f.EvidenceRoundIndices[0]
-		targetRoundIdx = &rIdx
-		for i, r := range m.currentSession.Rounds {
-			if r.RoundIndex == rIdx {
-				m.ecgSelectedRoundIdx = i
-				if targetSpanID == "" {
-					if len(r.ToolCallSpanIDs) > 0 {
-						targetSpanID = r.ToolCallSpanIDs[0]
-					} else if r.SpanID != "" {
-						targetSpanID = r.SpanID
-					}
-				}
+	if item.kind == auditItemHotspot && item.hotspotIdx >= 0 && item.hotspotIdx < len(doc.hotspots) {
+		hr := doc.hotspots[item.hotspotIdx]
+		targetSpanID := hr.sampleSpanID
+		var targetRoundIdx *int
+		for _, sp := range m.currentSession.Spans {
+			if sp.SpanID == targetSpanID {
+				targetRoundIdx = sp.RoundIndex
 				break
 			}
 		}
+		m.activeTab = TabWaterfall
+		m.syncWaterfallCursorBySpanID(targetSpanID)
+		if targetSpanID == "" {
+			if sp := m.selectedWaterfallSpan(); sp != nil {
+				targetSpanID = sp.SpanID
+				targetRoundIdx = sp.RoundIndex
+			}
+		}
+		m.openInspectorTarget(targetSpanID, targetRoundIdx)
+		return
 	}
 
-	// Jump straight to Waterfall + Inspector!
-	m.activeTab = TabWaterfall
-	m.syncWaterfallCursorBySpanID(targetSpanID)
-	if targetSpanID == "" {
-		if sp := m.selectedWaterfallSpan(); sp != nil {
-			targetSpanID = sp.SpanID
+	if item.kind == auditItemFinding && item.findingIdx >= 0 && item.findingIdx < len(doc.findings) {
+		f := doc.findings[item.findingIdx]
+		targetSpanID := ""
+		var targetRoundIdx *int
+		if len(f.EvidenceSpanIDs) > 0 {
+			targetSpanID = f.EvidenceSpanIDs[0]
 		}
+		if len(f.EvidenceRoundIndices) > 0 {
+			rIdx := f.EvidenceRoundIndices[0]
+			targetRoundIdx = &rIdx
+			for i, r := range m.currentSession.Rounds {
+				if r.RoundIndex == rIdx {
+					m.ecgSelectedRoundIdx = i
+					if targetSpanID == "" {
+						if len(r.ToolCallSpanIDs) > 0 {
+							targetSpanID = r.ToolCallSpanIDs[0]
+						} else if r.SpanID != "" {
+							targetSpanID = r.SpanID
+						}
+					}
+					break
+				}
+			}
+		}
+		m.activeTab = TabWaterfall
+		m.syncWaterfallCursorBySpanID(targetSpanID)
+		if targetSpanID == "" {
+			if sp := m.selectedWaterfallSpan(); sp != nil {
+				targetSpanID = sp.SpanID
+			}
+		}
+		m.openInspectorTarget(targetSpanID, targetRoundIdx)
+		return
 	}
-	m.openInspectorTarget(targetSpanID, targetRoundIdx)
+
+	m.openInspectorForCurrentContext()
 }
 
 func (m *Model) openInspectorForCurrentContext() {
@@ -1748,7 +2111,8 @@ func (m *Model) openInspectorForCurrentContext() {
 			return
 		}
 	case TabAudit:
-		m.jumpFromSelectedAuditFinding()
+		doc := m.buildAuditDoc(m.currentSession, m.mainContentWidth())
+		m.jumpFromSelectedAuditItem(doc)
 		return
 	}
 	if len(m.currentSession.Spans) > 0 {
@@ -1806,15 +2170,23 @@ func (m Model) handleLoadRawPayload() (tea.Model, tea.Cmd) {
 	return m, readPayloadCmd(m.backend, *ref, m.parseOptions(), m.payloadSeq)
 }
 
-// View renders the minimalist frameless hairline workspace sized strictly to (m.width x m.height).
+// View renders either the full-screen ViewIndex master table or the full-screen ViewDetail diagnostic studio,
+// strictly sized to (m.width x m.height).
 func (m Model) View() string {
-	layout := m.computeLayout()
-	w := layout.width
-	h := layout.height
+	w := maxInt(20, m.width)
+	h := maxInt(10, m.height)
 
 	if m.helpOpen {
 		return m.renderHelpOverlay(w, h)
 	}
+
+	if m.viewMode == ViewIndex {
+		return m.renderIndexView()
+	}
+
+	layout := m.computeLayout()
+	w = layout.width
+	h = layout.height
 
 	topBar := m.renderTopBar(w)
 	kpiBar := m.renderKPIStrip(w)
@@ -1856,7 +2228,6 @@ func (m Model) View() string {
 	all = append(all, bottomRule)
 	all = append(all, bottomBar)
 
-	// Enforce exact vertical viewport height and visual display width.
 	if len(all) > h {
 		all = all[:h]
 	}
@@ -1882,7 +2253,7 @@ func (m *Model) renderActiveTab(w, h int) string {
 	}
 }
 
-func (m Model) topBarLayout(width int) (string, string, [4]tabHitRect) {
+func (m Model) topBarLayout(width int) (string, string, tabHitRect, [4]tabHitRect) {
 	findingsCount := 0
 	gapsCount := 0
 	if m.currentSession != nil {
@@ -1892,36 +2263,41 @@ func (m Model) topBarLayout(width int) (string, string, [4]tabHitRect) {
 
 	var labels [4]string
 	if m.isZH() {
-		auditLbl := "体检"
+		hotLbl := "3 热点"
 		if findingsCount > 0 {
-			auditLbl = fmt.Sprintf("体检(%d)", findingsCount)
+			hotLbl = fmt.Sprintf("3 热点(%d)", findingsCount)
 		}
-		labels = [4]string{"心电图", "瀑布图", auditLbl, "对比"}
+		labels = [4]string{"1 概览", "2 时间轴", hotLbl, "4 对比"}
 	} else {
-		auditLbl := "Audit"
+		hotLbl := "3 Hotspots"
 		if findingsCount > 0 {
-			auditLbl = fmt.Sprintf("Audit(%d)", findingsCount)
+			hotLbl = fmt.Sprintf("3 Hotspots(%d)", findingsCount)
 		}
-		labels = [4]string{"ECG", "Waterfall", auditLbl, "Diff"}
+		labels = [4]string{"1 Overview", "2 Timeline", hotLbl, "4 Diff"}
 	}
 
-	brandText := " agent-xray"
-	brandGap := "     "
+	backText := m.tr(" ← 会话", " ← Sessions")
+	sepText := "  │  "
 	tabGap := "   "
 	if width < 104 {
-		brandGap = "   "
+		sepText = " │ "
 		tabGap = "  "
 	}
 	if width <= 76 {
-		brandText = " xray"
-		brandGap = "  "
+		backText = m.tr(" ←", " ←")
+		sepText = " │ "
+		tabGap = " "
 	}
 
 	var sb strings.Builder
-	brand := m.theme.Brand.Render(brandText)
-	sb.WriteString(brand)
-	sb.WriteString(brandGap)
-	cursorX := visualWidth(brand) + len(brandGap)
+	backRendered := m.theme.FooterKey.Render(backText)
+	sb.WriteString(backRendered)
+	backW := visualWidth(backRendered)
+	backRect := tabHitRect{x0: 0, x1: backW}
+
+	sepRendered := m.theme.Hairline.Render(sepText)
+	sb.WriteString(sepRendered)
+	cursorX := backW + visualWidth(sepRendered)
 
 	var rects [4]tabHitRect
 	tabsOrder := [4]Tab{TabECG, TabWaterfall, TabAudit, TabDiff}
@@ -1945,7 +2321,7 @@ func (m Model) topBarLayout(width int) (string, string, [4]tabHitRect) {
 	// Right status: plain understated text separated by " · ", zero background pills.
 	var statusItems []string
 	if m.pinnedSummaryA != nil {
-		statusItems = append(statusItems, m.theme.PillPin.Render("A"))
+		statusItems = append(statusItems, m.theme.PillPin.Render("[A]"))
 	}
 	if m.redact {
 		statusItems = append(statusItems, m.theme.PillRedactOn.Render(m.tr("脱敏", "redact")))
@@ -1971,6 +2347,9 @@ func (m Model) topBarLayout(width int) (string, string, [4]tabHitRect) {
 	if width-leftW-rightW < 1 {
 		leftBudget := maxInt(1, width-rightW-1)
 		left = truncateVisual(left, leftBudget)
+		if backRect.x1 > leftBudget {
+			backRect.x1 = leftBudget
+		}
 		for i := range rects {
 			if rects[i].x0 >= leftBudget {
 				rects[i].x0 = 0
@@ -1981,11 +2360,11 @@ func (m Model) topBarLayout(width int) (string, string, [4]tabHitRect) {
 		}
 	}
 
-	return left, right, rects
+	return left, right, backRect, rects
 }
 
 func (m Model) renderTopBar(width int) string {
-	left, right, _ := m.topBarLayout(width)
+	left, right, _, _ := m.topBarLayout(width)
 	gap := maxInt(0, width-visualWidth(left)-visualWidth(right))
 	return padRight(left+strings.Repeat(" ", gap)+right, width)
 }
@@ -1994,28 +2373,29 @@ func (m Model) renderTopBar(width int) string {
 func (m Model) renderKPIStrip(width int) string {
 	if m.currentSession == nil {
 		msg := m.tr(
-			" 未选中会话 — 选择左侧会话或按 R 扫描",
-			" No session selected — pick a session or press R to scan",
+			" 按 Esc 返回会话列表选择会话",
+			" Press Esc to return to Sessions",
 		)
 		if m.loadingSessions {
-			msg = m.tr(
-				" 正在扫描本机日志…",
-				" Scanning local agent logs…",
-			)
+			msg = m.tr(" 正在扫描本机日志…", " Scanning local agent logs…")
 		} else if m.loadingSessionID != "" {
-			msg = m.tr(" 正在解析…", " Loading session…")
+			if m.currentSummary != nil {
+				msg = m.tr(" 正在解析 ", " Loading ") + sessionDisplayTitle(*m.currentSummary) + "…"
+			} else {
+				msg = m.tr(" 正在解析…", " Loading session…")
+			}
 		}
 		return padRight(m.theme.Muted.Render(msg), width)
 	}
 
 	sess := m.currentSession
+	bd := computeActiveBreakdown(sess)
 	inStr := formatBilledInputKPI(sess.Totals.BilledUsage)
 	outStr := formatBilledOutputKPI(sess.Totals.BilledUsage)
 	wallStr := FormatDuration(sess.WallDurationMs)
 	hitStr := FormatPercent(sess.Totals.OverallCacheHitRate)
 	peakStr := FormatTokensQualified(sess.Totals.PeakContextTokens, false, sess.Totals.PeakContextBasis == ir.OccupancyRuntimeEstimated)
 
-	// Semantic tint ONLY on cache hit, compactions (>0), warnings, and critical health.
 	hitStyle := m.theme.Muted
 	if sess.Totals.OverallCacheHitRate != nil {
 		r := *sess.Totals.OverallCacheHitRate
@@ -2049,8 +2429,21 @@ func (m Model) renderKPIStrip(width int) string {
 		lblWall, lblIn, lblOut, lblCache, lblPeak, lblComp = "Wall ", "In ", "Out ", "Cache ", "Peak ", "Cmp "
 	}
 
+	var timeKPI string
+	if sess.WallDurationMs != nil && bd.activeMs > 0 && *sess.WallDurationMs > bd.activeMs*2 {
+		actStr := FormatDuration(&bd.activeMs)
+		wallCompact := formatDurationCompact(sess.WallDurationMs)
+		if m.isZH() {
+			timeKPI = m.theme.KPILabel.Render("活跃 ") + m.theme.KPIValue.Render(actStr) + " " + m.theme.Muted.Render(fmt.Sprintf("(跨度 %s)", wallCompact))
+		} else {
+			timeKPI = m.theme.KPILabel.Render("Active ") + m.theme.KPIValue.Render(actStr) + " " + m.theme.Muted.Render(fmt.Sprintf("(span %s)", wallCompact))
+		}
+	} else {
+		timeKPI = m.theme.KPILabel.Render(lblWall) + m.theme.KPIValue.Render(wallStr)
+	}
+
 	parts := []string{
-		m.theme.KPILabel.Render(lblWall) + m.theme.KPIValue.Render(wallStr),
+		timeKPI,
 		m.theme.KPILabel.Render(lblIn) + m.theme.KPIValue.Render(inStr),
 		m.theme.KPILabel.Render(lblOut) + m.theme.KPIValue.Render(outStr),
 		m.theme.KPILabel.Render(lblCache) + hitStyle.Render(hitStr),
@@ -2066,7 +2459,6 @@ func (m Model) renderKPIStrip(width int) string {
 	} else if sess.Integrity == ir.IntegrityDegraded {
 		right = " " + m.theme.SevWarning.Render(fmt.Sprintf(m.tr("降级 %d", "degraded %d"), len(sess.IntegrityIssues))) + " "
 	} else {
-		// Quiet right-aligned model & rounds context since Explorer uses clean 1-line rows.
 		mdl := primaryModelShort(sess.Models)
 		rnd := FormatInt(sess.RoundCount) + m.tr("轮", "r")
 		cand := " " + m.theme.Muted.Render(mdl+" · "+rnd) + " "
@@ -2178,35 +2570,90 @@ func (m Model) renderBottomBar(width int) string {
 		d string
 	}
 	var pairs []hintPair
-	if m.isZH() {
-		pairs = []hintPair{
-			{"j/k", "移动"},
-			{"h/l", "轮次"},
-			{"enter", "详情"},
-			{"/", "搜索"},
-			{"a", "代理"},
-			{"w", "追踪"},
-			{"c", "对比"},
-			{"e", "导出"},
-			{"?", "键位"},
-		}
-		if width >= 116 {
-			pairs = append(pairs, hintPair{"r", "脱敏"}, hintPair{"y", "中英"}, hintPair{"q", "退出"})
+
+	if m.viewMode == ViewIndex {
+		if m.isZH() {
+			pairs = []hintPair{
+				{"enter", "打开"},
+				{"j/k", "移动"},
+				{"/", "搜索"},
+				{"f", "筛选"},
+				{"a", "代理"},
+				{"c", "对比"},
+				{"R", "重扫"},
+				{"r", "脱敏"},
+				{"y", "中英"},
+				{"?", "键位"},
+				{"q", "退出"},
+			}
+		} else {
+			pairs = []hintPair{
+				{"enter", "open"},
+				{"j/k", "nav"},
+				{"/", "search"},
+				{"f", "filter"},
+				{"a", "agent"},
+				{"c", "diff"},
+				{"R", "rescan"},
+				{"r", "redact"},
+				{"y", "lang"},
+				{"?", "keys"},
+				{"q", "quit"},
+			}
 		}
 	} else {
-		pairs = []hintPair{
-			{"j/k", "nav"},
-			{"h/l", "round"},
-			{"enter", "inspect"},
-			{"/", "search"},
-			{"a", "agent"},
-			{"w", "watch"},
-			{"c", "diff"},
-			{"e", "export"},
-			{"?", "keys"},
-		}
-		if width >= 116 {
-			pairs = append(pairs, hintPair{"r", "redact"}, hintPair{"y", "lang"}, hintPair{"q", "quit"})
+		if m.isZH() {
+			pairs = []hintPair{
+				{"esc", "会话"},
+				{"1-4", "视图"},
+				{"enter", "详情"},
+			}
+			switch m.activeTab {
+			case TabECG:
+				pairs = append(pairs, hintPair{"h/l", "轮次"}, hintPair{"s", "缩放"})
+			case TabWaterfall:
+				pairs = append(pairs, hintPair{"z", "比例"}, hintPair{"t", "执行树"})
+			case TabAudit:
+				pairs = append(pairs, hintPair{"m", "耗时/体积"})
+			case TabDiff:
+				pairs = append(pairs, hintPair{"t", "对齐"})
+			}
+			pairs = append(pairs,
+				hintPair{"x", "交接"},
+				hintPair{"e", "导出"},
+				hintPair{"w", "追踪"},
+				hintPair{"c", "对比"},
+				hintPair{"?", "键位"},
+			)
+			if width >= 122 {
+				pairs = append(pairs, hintPair{"r", "脱敏"}, hintPair{"y", "中英"}, hintPair{"q", "退出"})
+			}
+		} else {
+			pairs = []hintPair{
+				{"esc", "sessions"},
+				{"1-4", "tabs"},
+				{"enter", "inspect"},
+			}
+			switch m.activeTab {
+			case TabECG:
+				pairs = append(pairs, hintPair{"h/l", "round"}, hintPair{"s", "scale"})
+			case TabWaterfall:
+				pairs = append(pairs, hintPair{"z", "scale"}, hintPair{"t", "tree"})
+			case TabAudit:
+				pairs = append(pairs, hintPair{"m", "time/bytes"})
+			case TabDiff:
+				pairs = append(pairs, hintPair{"t", "align"})
+			}
+			pairs = append(pairs,
+				hintPair{"x", "handoff"},
+				hintPair{"e", "export"},
+				hintPair{"w", "watch"},
+				hintPair{"c", "diff"},
+				hintPair{"?", "keys"},
+			)
+			if width >= 122 {
+				pairs = append(pairs, hintPair{"r", "redact"}, hintPair{"y", "lang"}, hintPair{"q", "quit"})
+			}
 		}
 	}
 
@@ -2223,67 +2670,66 @@ func (m Model) renderHelpOverlay(width, height int) string {
 		rawLines = []string{
 			m.theme.Primary.Render("agent-xray — 快捷键"),
 			"",
-			m.theme.FooterKey.Render("导航与焦点"),
-			"  j / k (↑ / ↓)      上下移动或滚动（含体检全区滚动）",
+			m.theme.FooterKey.Render("两级全屏导航（会话列表 ↔ 诊断视图）"),
+			"  Enter / 点击行     从全屏会话列表进入全屏诊断视图",
+			"  Esc / Backspace    从诊断视图平滑返回会话列表（保留光标/搜索/滚动）",
+			"  j / k (↑ / ↓)      上下移动或滚动（索引 0ms 零延迟浏览）",
 			"  Space / b / Ctrl+D 向下 / 向上半页滚动（支持 PgDn / PgUp）",
 			"  g / G              快速跳转到顶部 / 底部",
-			"  h / l (← / →)      切心电图轮次 / 折叠树节点 / 左右切栏",
-			"  Tab / Shift+Tab    顺 / 逆序切换焦点（会话 ↔ 主视图 ↔ 详情）",
-			"  Esc                逐层返回（帮助 → 详情 → 搜索 → 列表）",
-			"  [                  折叠 / 展开左侧会话列表",
-			"  /  ·  a  ·  R      模糊搜索 · 切换代理筛选 · 重新扫描日志",
+			"  / · f · a · R      搜索 · 精选/全部/长重 · 代理筛选 · 重新扫描",
+			"  [                  在宽屏详情页(>=140列)按需折叠/展开快速切换栏",
 			"",
-			m.theme.FooterKey.Render("视图与详情"),
-			"  1 / 2 / 3 / 4      心电图 / 瀑布图 / 体检 / 对比",
-			"  Enter / i          打开详情（体检页 Enter 直接跳瀑布）",
-			"  n / p (或 [ / ])   保持详情打开，无缝切换上一/下一项",
+			m.theme.FooterKey.Render("四视图诊断工作室"),
+			"  1 / 2 / 3 / 4      1 概览(盲文心电图) / 2 时间轴 / 3 热点 / 4 对比",
+			"  h / l (← / →)      步进盲文心电图轮次 / 折叠执行树节点",
+			"  s / z / m          心电图缩放(1) / 时间轴活跃·Turn·全局(2) / 热点耗时↔体积(3)",
+			"  t                  切换时间轴↔执行树 (2) 或对比对齐模式 (4)",
+			"  Enter / i          打开详情（热点页 Enter 直接跳时间轴+详情）",
+			"  n / p (或 [ / ])   保持详情打开，无缝步进上一/下一项",
 			"  L                  按需读取最多 64 KiB 本机原始日志",
-			"  t                  切换瀑布↔执行树 (2) 或对比对齐模式 (4)",
 			"",
-			m.theme.FooterKey.Render("实时、对比、隐私与语言"),
+			m.theme.FooterKey.Render("交接、对比、实时、隐私与语言"),
+			"  x                  复制脱敏 Handoff / Triage Markdown 交接简报",
+			"  c / C              固定基线 [A] / 二次按 c 立即对比 A vs B / 重固定",
 			"  w                  开关本机只读实时跟踪（Live Watch）",
-			"  c / C              固定基线 A / 对比 A vs B / 重新固定",
-			"  r                  开关敏感信息脱敏（默认开启）",
-			"  e                  导出零 JS 离线 HTML 报告",
-			"  y / F2             即时切换语言（中文 ↔ English）",
-			"  ? / q / Ctrl+C     开关帮助 / 退出",
+			"  r / e              开关脱敏（默认开启）/ 导出零 JS 离线 HTML",
+			"  y / F2 / ? / q     中英切换 / 帮助 / 退出",
 			"",
-			m.theme.Muted.Render("鼠标：悬停滚轮即滚（3 行/格），左键点击标签/会话/条目。按 ? 或 Esc 关闭。"),
+			m.theme.Muted.Render("鼠标：滚轮即滚，左键点击会话行 / ← 会话 / 标签 / 条目。按 ? 或 Esc 关闭。"),
 		}
 	} else {
 		rawLines = []string{
 			m.theme.Primary.Render("agent-xray — Keyboard Shortcuts"),
 			"",
-			m.theme.FooterKey.Render("Navigation & Focus"),
-			"  j / k (↑ / ↓)      Move selection or scroll active panel",
+			m.theme.FooterKey.Render("2-Level Full-Screen Navigation (Index <-> Detail)"),
+			"  Enter / Click row  Open highlighted session in full-screen Detail Studio",
+			"  Esc / Backspace    Return smoothly to Session Index (preserves cursor & search)",
+			"  j / k (↑ / ↓)      Navigate or scroll (0ms instant browsing in Index)",
 			"  Space / b / Ctrl+D Half-page down / up (also PgDn / PgUp)",
 			"  g / G              Jump to top / bottom",
-			"  h / l (← / →)      Step ECG rounds / fold Tree / switch pane",
-			"  Tab / Shift+Tab    Cycle focus forward / backward",
-			"  Esc                Layered back-out (Help → Inspector → Search → Explorer)",
-			"  [                  Collapse / expand Session Explorer",
-			"  /  ·  a  ·  R      Fuzzy search · Cycle Agent filter · Rescan logs",
+			"  / · f · a · R      Search · Smart/All/Heavy filter · Agent · Rescan",
+			"  [                  Toggle optional left quick-switcher rail in Detail (>=140 cols)",
 			"",
-			m.theme.FooterKey.Render("Views & Inspection"),
-			"  1 / 2 / 3 / 4      ECG / Waterfall / Audit / Diff",
-			"  Enter / i          Open Inspector (Audit Enter jumps to Waterfall)",
+			m.theme.FooterKey.Render("4-Tab Diagnostic Studio"),
+			"  1 / 2 / 3 / 4      1 Overview (Braille ECG) / 2 Timeline / 3 Hotspots / 4 Diff",
+			"  h / l (← / →)      Step Braille ECG rounds / fold Execution Tree nodes",
+			"  s / z / m          ECG Y-scale (1) / Timeline Active·Turn·Global (2) / Hotspots Time↔Bytes (3)",
+			"  t                  Toggle Timeline↔Tree (2) or Diff Alignment (4)",
+			"  Enter / i          Open Inspector (Hotspots Enter jumps to Timeline + Inspector)",
 			"  n / p (or [ / ])   Step next / prev item while keeping Inspector open",
 			"  L                  Lazily load 64 KiB raw source window in Inspector",
-			"  t                  Toggle Waterfall↔Tree (Tab 2) or Diff Align (Tab 4)",
 			"",
-			m.theme.FooterKey.Render("Live Watch, Diff, Privacy & Language"),
+			m.theme.FooterKey.Render("Handoff, Diff, Live Watch, Privacy & Language"),
+			"  x                  Copy redacted Handoff / Triage Markdown brief to clipboard",
+			"  c / C              Pin Baseline [A] / Compare A vs B immediately / Re-pin",
 			"  w                  Toggle local read-only Live Watch",
-			"  c / C              Pin Baseline A / Compare A vs B / Re-pin A",
-			"  r                  Toggle secret redaction (default ON)",
-			"  e                  Export zero-JS offline HTML report",
-			"  y / F2             Toggle UI language instantly (中文 ↔ English)",
-			"  ? / q / Ctrl+C     Toggle Help / Quit cleanly",
+			"  r / e              Toggle secret redaction (default ON) / Export offline HTML",
+			"  y / F2 / ? / q     Toggle 中文↔EN / Help / Quit",
 			"",
-			m.theme.Muted.Render("Mouse: hover-aware wheel (3 rows/tick), click tabs/sessions/items. Press ? or Esc to close."),
+			m.theme.Muted.Render("Mouse: wheel scrolls, left-click rows / ← Sessions / tabs / items. Press ? or Esc to close."),
 		}
 	}
 
-	// Ensure modal fits cleanly even on compact terminals (e.g. 80x24 or 40x12).
 	maxContentW := maxInt(10, width-8)
 	maxContentH := maxInt(3, height-4)
 	if len(rawLines) > maxContentH {
@@ -2299,7 +2745,6 @@ func (m Model) renderHelpOverlay(width, height int) string {
 		modalStyle = modalStyle.Padding(0, 1)
 	}
 	box := modalStyle.Render(content)
-	// Transparent surrounding whitespace inherits the user's native terminal background.
 	placed := lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 	lines := strings.Split(placed, "\n")
 	if len(lines) > height {

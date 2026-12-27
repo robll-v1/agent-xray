@@ -776,3 +776,130 @@ func FormatPreview(s string, opts adapters.ParseOptions, counts map[string]int) 
 	}
 	return TruncatePreview(out, maxRunes)
 }
+
+var titleBoilerplateTags = []string{
+	"environment_context",
+	"instructions",
+	"permissions instructions",
+	"user_instructions",
+	"system_instructions",
+	"collaboration_mode",
+	"system-reminder",
+	"system_message",
+	"local-command-caveat",
+	"command-name",
+	"turn_aborted",
+	"additional_metadata",
+	"ephemeral_message",
+}
+
+// CleanTitleText strips leading/wrapping system or XML boilerplate blocks
+// (such as <environment_context>, <INSTRUCTIONS>, # AGENTS.md instruction
+// blocks, <permissions instructions>, <SYSTEM_MESSAGE>, etc.) and unwraps
+// <USER_REQUEST>...</USER_REQUEST> so session titles show real user intent.
+// Returns "" when raw consists solely of boilerplate wrappers.
+func CleanTitleText(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	// Unwrap <USER_REQUEST>...</USER_REQUEST> when present (e.g. Antigravity USER_INPUT).
+	if unwrapped, ok := unwrapXMLTag(s, "user_request"); ok {
+		s = strings.TrimSpace(unwrapped)
+		if s == "" {
+			return ""
+		}
+	}
+
+	for {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return ""
+		}
+		low := strings.ToLower(s)
+
+		// Antigravity system message preamble: "The following is a <SYSTEM_MESSAGE>..."
+		if strings.HasPrefix(low, "the following is a <system_message>") {
+			closeTag := "</system_message>"
+			if idx := strings.Index(low, closeTag); idx >= 0 {
+				s = s[idx+len(closeTag):]
+				continue
+			}
+			return ""
+		}
+
+		// Codex/Astra injected "# AGENTS.md..." wrapper block.
+		if strings.HasPrefix(low, "# agents.md") {
+			closeTag := "</instructions>"
+			if idx := strings.Index(low, closeTag); idx >= 0 {
+				s = s[idx+len(closeTag):]
+				continue
+			}
+			return ""
+		}
+
+		// Leading XML boilerplate tags (<environment_context>, <INSTRUCTIONS>, etc.).
+		if strings.HasPrefix(s, "<") {
+			matched := false
+			for _, tag := range titleBoilerplateTags {
+				if hasLeadingXMLTag(low, tag) {
+					closeTag := "</" + tag + ">"
+					if idx := strings.Index(low, closeTag); idx >= 0 {
+						s = s[idx+len(closeTag):]
+						matched = true
+						break
+					}
+					// Unclosed or truncated boilerplate wrapper covers the remainder of this snippet.
+					return ""
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+
+		break
+	}
+
+	return strings.TrimSpace(s)
+}
+
+func hasLeadingXMLTag(lowerStr, tag string) bool {
+	prefix := "<" + tag
+	if !strings.HasPrefix(lowerStr, prefix) {
+		return false
+	}
+	if len(lowerStr) == len(prefix) {
+		return false
+	}
+	next := lowerStr[len(prefix)]
+	return next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '/'
+}
+
+func unwrapXMLTag(s, tag string) (string, bool) {
+	low := strings.ToLower(s)
+	openPrefix := "<" + tag
+	openIdx := strings.Index(low, openPrefix)
+	if openIdx < 0 {
+		return "", false
+	}
+	// Only unwrap when the tag starts the message (possibly after whitespace).
+	if strings.TrimSpace(s[:openIdx]) != "" {
+		return "", false
+	}
+	if !hasLeadingXMLTag(low[openIdx:], tag) {
+		return "", false
+	}
+	gtOff := strings.IndexByte(s[openIdx:], '>')
+	if gtOff < 0 {
+		return "", false
+	}
+	contentStart := openIdx + gtOff + 1
+	closeTag := "</" + tag + ">"
+	if closeIdx := strings.Index(low[contentStart:], closeTag); closeIdx >= 0 {
+		return s[contentStart : contentStart+closeIdx], true
+	}
+	// Truncated before closing tag: keep everything after the opening tag.
+	return s[contentStart:], true
+}

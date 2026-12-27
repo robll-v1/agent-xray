@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -26,6 +28,8 @@ import (
 	"agent-xray/internal/diagnostics"
 	"agent-xray/internal/diff"
 	"agent-xray/internal/export"
+	"agent-xray/internal/handoff"
+	"agent-xray/internal/hotspot"
 	"agent-xray/internal/index"
 	"agent-xray/internal/ir"
 	"agent-xray/internal/redact"
@@ -55,6 +59,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runTUI(args[1:], stdout, stderr)
 	case "inspect":
 		return runInspect(args[1:], stdout, stderr)
+	case "top":
+		return runTop(args[1:], stdout, stderr)
+	case "handoff":
+		return runHandoff(args[1:], stdout, stderr)
 	case "diff":
 		return runDiff(args[1:], stdout, stderr)
 	case "export":
@@ -77,6 +85,8 @@ func printUsage(w io.Writer) {
 Usage:
   agent-xray [tui] [--agent <kind>] [--lang zh|en] [--dir <kind=path>]... [--no-redact]
   agent-xray inspect <id|path> [--lang zh|en] [--json] [--no-redact] [--mask-home] [--dir <kind=path>]...
+  agent-xray top <id|path> [--metric time|bytes] [--limit N] [--folded] [--lang zh|en] [--json] [--no-redact] [--mask-home] [--dir <kind=path>]...
+  agent-xray handoff <id|path> [--copy] [--lang zh|en] [--no-redact] [--mask-home] [--dir <kind=path>]...
   agent-xray diff <idA> <idB> [--align progress|round] [--lang zh|en] [--json] [--no-redact] [--dir <kind=path>]...
   agent-xray export <id|path> -o <out.html> [--lang zh|en] [--no-redact] [--mask-home] [--dir <kind=path>]...
   agent-xray smoke [--limit N] [--json] [--dir <kind=path>]...
@@ -87,8 +97,11 @@ Flags:
   --dir <kind=path>    Override local discovery root for an agent kind (repeatable)
   --no-redact          Disable secret redaction (redaction is ON by default)
   --mask-home          Mask user home directory prefix with ~
+  --metric <mode>      Hotspot metric for top: time (default) or bytes
+  --folded             Emit Brendan Gregg folded stacks for flamegraph.pl / speedscope (top)
+  --copy               Copy generated Markdown handoff brief to system clipboard (handoff)
   --align <mode>       Diff alignment mode: progress (default) or round
-  --limit <N>          Max sessions to parse per agent during smoke (default 5; 0 = all)
+  --limit <N>          Max rows for top (default 20) or sessions per agent for smoke (default 5; 0 = all)
   --json               Emit strict RFC-8259 JSON output
   -o <out.html>        Output path for standalone zero-JS offline HTML export
   -h, --help           Show help
@@ -104,6 +117,17 @@ func parseLangFlag(raw string) (string, error) {
 		return "en", nil
 	default:
 		return "", fmt.Errorf("invalid --lang %q (expected zh or en)", raw)
+	}
+}
+
+func parseMetricFlag(raw string) (hotspot.Metric, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(hotspot.MetricTime):
+		return hotspot.MetricTime, nil
+	case string(hotspot.MetricBytes):
+		return hotspot.MetricBytes, nil
+	default:
+		return "", fmt.Errorf("invalid --metric %q (expected time or bytes)", raw)
 	}
 }
 
@@ -426,7 +450,88 @@ func (b *tuiBackend) effectiveLang() string {
 	return "zh"
 }
 
-var _ tui.Backend = (*tuiBackend)(nil)
+var (
+	_ tui.Backend         = (*tuiBackend)(nil)
+	_ tui.HandoffExporter = (*tuiBackend)(nil)
+)
+
+// clipboardWriter copies text to the local system clipboard. Swapped in unit tests.
+var clipboardWriter = writeClipboard
+
+type clipboardCandidate struct {
+	bin        string
+	args       []string
+	captureErr bool
+}
+
+func clipboardCandidates() []clipboardCandidate {
+	if runtime.GOOS == "darwin" {
+		return []clipboardCandidate{
+			{bin: "pbcopy", captureErr: true},
+			{bin: "wl-copy"},
+			{bin: "xclip", args: []string{"-selection", "clipboard"}},
+		}
+	}
+	if strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != "" {
+		return []clipboardCandidate{
+			{bin: "wl-copy"},
+			{bin: "xclip", args: []string{"-selection", "clipboard"}},
+			{bin: "pbcopy", captureErr: true},
+		}
+	}
+	return []clipboardCandidate{
+		{bin: "xclip", args: []string{"-selection", "clipboard"}},
+		{bin: "wl-copy"},
+		{bin: "pbcopy", captureErr: true},
+	}
+}
+
+func writeClipboard(text string) error {
+	var lastErr error
+	foundAny := false
+	for _, cand := range clipboardCandidates() {
+		binPath, err := exec.LookPath(cand.bin)
+		if err != nil {
+			continue
+		}
+		foundAny = true
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, binPath, cand.args...)
+		cmd.Stdin = strings.NewReader(text)
+		var errBuf bytes.Buffer
+		if cand.captureErr {
+			cmd.Stderr = &errBuf
+		}
+		runErr := cmd.Run()
+		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+		cancel()
+		if runErr == nil {
+			return nil
+		}
+		if timedOut {
+			lastErr = fmt.Errorf("clipboard command %q timed out", cand.bin)
+			continue
+		}
+		detail := strings.TrimSpace(errBuf.String())
+		if detail != "" {
+			lastErr = fmt.Errorf("clipboard command %q failed: %v (%s)", cand.bin, runErr, detail)
+		} else {
+			lastErr = fmt.Errorf("clipboard command %q failed: %w", cand.bin, runErr)
+		}
+	}
+	if !foundAny {
+		return errors.New("clipboard unavailable: none of pbcopy, xclip, or wl-copy found in PATH")
+	}
+	return lastErr
+}
+
+func countLines(s string) int {
+	trimmed := strings.TrimRight(s, "\n")
+	if trimmed == "" {
+		return 0
+	}
+	return strings.Count(trimmed, "\n") + 1
+}
 
 func (b *tuiBackend) ListSessions(ctx context.Context) ([]ir.TraceSessionSummary, error) {
 	summaries, errs := b.store.DiscoverAll(ctx)
@@ -489,6 +594,39 @@ func (b *tuiBackend) ExportHTML(session *ir.TraceSession, opts adapters.ParseOpt
 		return "", err
 	}
 	return outPath, nil
+}
+
+func (b *tuiBackend) CopyHandoff(session *ir.TraceSession, opts adapters.ParseOptions, lang string) (int, error) {
+	if session == nil {
+		return 0, errors.New("cannot generate handoff brief for nil session")
+	}
+	effectiveLang := strings.TrimSpace(lang)
+	if effectiveLang == "" {
+		effectiveLang = b.effectiveLang()
+	}
+	homeDir := ""
+	if b != nil {
+		homeDir = b.homeDir
+	}
+	redactOpts := redact.Options{
+		RedactSecrets: opts.Redact,
+		MaskHomeDir:   opts.MaskHomeDir,
+		HomeDir:       homeDir,
+	}
+	brief := handoff.Generate(session, handoff.Options{
+		Redact: redactOpts,
+		Lang:   effectiveLang,
+	})
+	if strings.TrimSpace(brief) == "" {
+		return 0, errors.New("generated handoff brief is empty")
+	}
+	if clipboardWriter == nil {
+		return 0, errors.New("clipboard writer is not configured")
+	}
+	if err := clipboardWriter(brief); err != nil {
+		return 0, err
+	}
+	return countLines(brief), nil
 }
 
 func (b *tuiBackend) WatchSession(ctx context.Context, summary ir.TraceSessionSummary, opts adapters.ParseOptions) (<-chan tui.WatchEvent, error) {
@@ -873,6 +1011,217 @@ func printInspectSummaryEN(w io.Writer, s *ir.TraceSession) {
 			fmt.Fprintf(w, "  - %s (%s): %s\n", g.Code, g.Scope, g.Reason)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: top
+// ---------------------------------------------------------------------------
+
+func runTop(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("top", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var metricFlag string
+	var limit int
+	var folded bool
+	var langFlag string
+	var asJSON bool
+	var noRedact bool
+	var maskHome bool
+	var dirs dirOverrideList
+	fs.StringVar(&metricFlag, "metric", string(hotspot.MetricTime), "Hotspot metric: time (default) or bytes")
+	fs.IntVar(&limit, "limit", 20, "Max hotspot rows to display in table mode (0 = all)")
+	fs.BoolVar(&folded, "folded", false, "Emit Brendan Gregg folded stacks for flamegraph.pl / speedscope")
+	fs.StringVar(&langFlag, "lang", "zh", "Text output language: zh (default) or en")
+	fs.BoolVar(&asJSON, "json", false, "Emit strict JSON hotspot.Profile")
+	fs.BoolVar(&noRedact, "no-redact", false, "Disable secret redaction")
+	fs.BoolVar(&maskHome, "mask-home", false, "Mask user home directory prefix with ~")
+	fs.Var(&dirs, "dir", "Override discovery root (<kind=path>, repeatable)")
+	fs.Usage = func() {
+		fmt.Fprintln(stdout, "Usage: agent-xray top <id|path> [--metric time|bytes] [--limit N] [--folded] [--lang zh|en] [--json] [--no-redact] [--mask-home] [--dir <kind=path>]...")
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"metric": true,
+		"limit":  true,
+		"lang":   true,
+		"dir":    true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	lang, err := parseLangFlag(langFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-xray top: %v\n", err)
+		return 2
+	}
+	metric, err := parseMetricFlag(metricFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-xray top: %v\n", err)
+		return 2
+	}
+	if limit < 0 {
+		fmt.Fprintf(stderr, "agent-xray top: invalid --limit %d (must be >= 0)\n", limit)
+		return 2
+	}
+	if folded && asJSON {
+		fmt.Fprintln(stderr, "agent-xray top: --folded and --json cannot be used together")
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "agent-xray top: expected exactly 1 argument <id|path>")
+		return 2
+	}
+
+	opts := adapters.DefaultParseOptions()
+	opts.Redact = !noRedact
+	opts.MaskHomeDir = maskHome
+	homeDir := resolveHomeDir(dirs.homeDir)
+	store, _ := newStoreAndBackend(homeDir, opts, dirs.overrides)
+
+	ctx := context.Background()
+	summary, err := store.ResolveSessionContext(ctx, fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-xray top: %v\n", err)
+		return 1
+	}
+	sess, err := store.LoadSession(ctx, summary, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-xray top: load %s: %v\n", summary.ID, err)
+		return 1
+	}
+
+	displaySess := sess
+	if maskHome {
+		displaySess = cloneSessionWithRedaction(sess, redact.Options{
+			RedactSecrets: !noRedact,
+			MaskHomeDir:   true,
+			HomeDir:       homeDir,
+		})
+	}
+
+	if folded {
+		out := hotspot.FormatFolded(displaySess, metric)
+		if out != "" {
+			_, _ = io.WriteString(stdout, out)
+		}
+		return 0
+	}
+
+	prof := hotspot.Build(displaySess, metric)
+	if asJSON {
+		if err := writeStrictJSON(stdout, prof); err != nil {
+			fmt.Fprintf(stderr, "agent-xray top: marshal json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintln(stdout, hotspot.FormatTopTable(prof, limit, lang))
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: handoff
+// ---------------------------------------------------------------------------
+
+func runHandoff(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("handoff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var copyClip bool
+	var langFlag string
+	var noRedact bool
+	var maskHome bool
+	var dirs dirOverrideList
+	fs.BoolVar(&copyClip, "copy", false, "Also copy generated Markdown brief to system clipboard")
+	fs.StringVar(&langFlag, "lang", "zh", "Brief language: zh (default) or en")
+	fs.BoolVar(&noRedact, "no-redact", false, "Disable secret redaction")
+	fs.BoolVar(&maskHome, "mask-home", false, "Mask user home directory prefix with ~")
+	fs.Var(&dirs, "dir", "Override discovery root (<kind=path>, repeatable)")
+	fs.Usage = func() {
+		fmt.Fprintln(stdout, "Usage: agent-xray handoff <id|path> [--copy] [--lang zh|en] [--no-redact] [--mask-home] [--dir <kind=path>]...")
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"lang": true,
+		"dir":  true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	lang, err := parseLangFlag(langFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-xray handoff: %v\n", err)
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "agent-xray handoff: expected exactly 1 argument <id|path>")
+		return 2
+	}
+
+	opts := adapters.DefaultParseOptions()
+	opts.Redact = !noRedact
+	opts.MaskHomeDir = maskHome
+	homeDir := resolveHomeDir(dirs.homeDir)
+	store, _ := newStoreAndBackend(homeDir, opts, dirs.overrides)
+
+	ctx := context.Background()
+	summary, err := store.ResolveSessionContext(ctx, fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-xray handoff: %v\n", err)
+		return 1
+	}
+	sess, err := store.LoadSession(ctx, summary, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-xray handoff: load %s: %v\n", summary.ID, err)
+		return 1
+	}
+
+	redactOpts := redact.Options{
+		RedactSecrets: !noRedact,
+		MaskHomeDir:   maskHome,
+		HomeDir:       homeDir,
+	}
+	brief := handoff.Generate(sess, handoff.Options{
+		Redact: redactOpts,
+		Lang:   lang,
+	})
+	if brief != "" && !strings.HasSuffix(brief, "\n") {
+		brief += "\n"
+	}
+	if _, err := io.WriteString(stdout, brief); err != nil {
+		fmt.Fprintf(stderr, "agent-xray handoff: write stdout: %v\n", err)
+		return 1
+	}
+
+	if copyClip {
+		if clipboardWriter == nil {
+			fmt.Fprintln(stderr, "agent-xray handoff: clipboard writer is not configured")
+			return 1
+		}
+		if err := clipboardWriter(brief); err != nil {
+			fmt.Fprintf(stderr, "agent-xray handoff: copy to clipboard: %v\n", err)
+			return 1
+		}
+		lines := countLines(brief)
+		if lang == "en" {
+			fmt.Fprintf(stderr, "Copied handoff brief to clipboard (%d lines)\n", lines)
+		} else {
+			fmt.Fprintf(stderr, "已复制交接摘要到剪贴板（%d 行）\n", lines)
+		}
+	}
+	return 0
 }
 
 // ---------------------------------------------------------------------------

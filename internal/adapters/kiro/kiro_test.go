@@ -399,3 +399,281 @@ func hasGap(gaps []ir.CoverageGap, code ir.CoverageGapCode) bool {
 	}
 	return false
 }
+
+func assertStrictParentBeforeChildOrder(t *testing.T, spans []ir.TraceSpan) map[string]int {
+	t.Helper()
+	pos := make(map[string]int, len(spans))
+	for i, sp := range spans {
+		if sp.ParentSpanID != "" {
+			pPos, ok := pos[sp.ParentSpanID]
+			if !ok {
+				t.Fatalf("span[%d] %s (%s) references ParentSpanID %q which was not emitted before it", i, sp.SpanID, sp.Kind, sp.ParentSpanID)
+			}
+			if pPos >= i {
+				t.Fatalf("span[%d] %s (%s) has parent %q at %d >= %d", i, sp.SpanID, sp.Kind, sp.ParentSpanID, pPos, i)
+			}
+		}
+		pos[sp.SpanID] = i
+	}
+	return pos
+}
+
+func TestFormatB_ChronologicalTurnRoundToolWaitOrder(t *testing.T) {
+	root := t.TempDir()
+	sessDir := filepath.Join(root, "ws01", "sess_multi-turn-order")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sj := `{
+		"schemaVersion": "1.0.0",
+		"dataModelVersion": 1,
+		"id": "sess_multi-turn-order",
+		"title": "Multi-turn chronological ordering check",
+		"status": "idle",
+		"modelId": "claude-opus-5.5",
+		"createdAt": "2026-12-24T03:00:00.000Z",
+		"lastModifiedAt": "2026-12-24T03:05:00.000Z",
+		"workspacePaths": ["/tmp/demo"]
+	}`
+	msgs := strings.Join([]string{
+		`{"id":"u1","timestamp":"2026-12-24T03:00:00.100Z","payload":{"type":"user","content":"First turn request"}}`,
+		`{"id":"t1s","timestamp":"2026-12-24T03:00:00.200Z","payload":{"type":"turn_start","turnId":"turn-1","executionId":"turn-1"}}`,
+		`{"id":"a1","timestamp":"2026-12-24T03:00:01.000Z","payload":{"type":"assistant","operationType":"Reasoning","responseMessageId":"resp-1","turnId":"turn-1","content":"Thinking turn 1"}}`,
+		`{"id":"tc1","timestamp":"2026-12-24T03:00:01.100Z","payload":{"type":"tool_call","toolCallId":"toolu_1","toolName":"execute_bash","args":{"command":"go test ./..."},"turnId":"turn-1"}}`,
+		`{"id":"pi1","timestamp":"2026-12-24T03:00:01.200Z","payload":{"type":"pending_interaction","interactionType":"tool_approval","toolCallId":"run_command_toolu_1","modelToolUseId":"toolu_1","question":"go test ./...","turnId":"turn-1"}}`,
+		`{"id":"ir1","timestamp":"2026-12-24T03:00:01.300Z","payload":{"type":"interaction_resolved","toolCallId":"run_command_toolu_1","modelToolUseId":"toolu_1","outcome":"selected","selectedOption":"accept"}}`,
+		`{"id":"tr1","timestamp":"2026-12-24T03:00:02.000Z","payload":{"type":"tool_result","toolCallId":"toolu_1","content":"PASS","success":true,"status":"completed","durationMs":700,"turnId":"turn-1"}}`,
+		`{"id":"a2","timestamp":"2026-12-24T03:00:03.000Z","payload":{"type":"assistant","operationType":"Say","responseMessageId":"resp-2","turnId":"turn-1","content":"Done turn 1"}}`,
+		`{"id":"t1e","timestamp":"2026-12-24T03:00:03.100Z","payload":{"type":"turn_end","turnId":"turn-1","stopReason":"end_turn"}}`,
+		`{"id":"u2","timestamp":"2026-12-24T03:02:00.000Z","payload":{"type":"user","content":"Second turn request"}}`,
+		`{"id":"t2s","timestamp":"2026-12-24T03:02:00.100Z","payload":{"type":"turn_start","turnId":"turn-2","executionId":"turn-2"}}`,
+		`{"id":"a3","timestamp":"2026-12-24T03:02:01.000Z","payload":{"type":"assistant","operationType":"Say","responseMessageId":"resp-3","turnId":"turn-2","content":"Checking file"}}`,
+		`{"id":"tc2","timestamp":"2026-12-24T03:02:01.100Z","payload":{"type":"tool_call","toolCallId":"toolu_2","toolName":"read_file","args":{"path":"/tmp/demo/a.go"},"turnId":"turn-2"}}`,
+		`{"id":"tr2","timestamp":"2026-12-24T03:02:01.200Z","payload":{"type":"tool_result","toolCallId":"toolu_2","content":"package demo","success":true,"status":"completed","durationMs":10,"turnId":"turn-2"}}`,
+		`{"id":"err2","timestamp":"2026-12-24T03:02:02.000Z","payload":{"type":"session_metadata","key":"displayError","value":{"errorType":"Warning","message":"Transient retry"},"turnId":"turn-2"}}`,
+		`{"id":"t2e","timestamp":"2026-12-24T03:02:02.500Z","payload":{"type":"turn_end","turnId":"turn-2","stopReason":"end_turn"}}`,
+	}, "\n") + "\n"
+
+	if err := os.WriteFile(filepath.Join(sessDir, "session.json"), []byte(sj), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "messages.jsonl"), []byte(msgs), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := New()
+	sums, err := ad.Discover([]string{root}, adapters.DefaultParseOptions())
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("Discover got %d, err=%v", len(sums), err)
+	}
+	if sums[0].UpdatedAtISO == "" || sums[0].SourceMtimeUnix <= 0 || sums[0].SourceSizeBytes <= 0 {
+		t.Fatalf("Discover missing Explorer metadata: %+v", sums[0])
+	}
+
+	sess, err := ad.Parse(sums[0], adapters.DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+
+	pos := assertStrictParentBeforeChildOrder(t, sess.Spans)
+	wantOrder := []string{
+		"span-session",
+		"span-turn-1",
+		"span-round-1",
+		"span-thinking-1",
+		"span-tool-1",
+		"span-wait-1",
+		"span-round-2",
+		"span-turn-2",
+		"span-round-3",
+		"span-tool-2",
+		"span-error-1",
+	}
+	for i := 0; i < len(wantOrder)-1; i++ {
+		a, okA := pos[wantOrder[i]]
+		b, okB := pos[wantOrder[i+1]]
+		if !okA || !okB {
+			t.Fatalf("missing expected span %s(%v) or %s(%v); all=%v", wantOrder[i], okA, wantOrder[i+1], okB, pos)
+		}
+		if a >= b {
+			t.Fatalf("out-of-order spans: %s (%d) must appear strictly BEFORE %s (%d); all=%v", wantOrder[i], a, wantOrder[i+1], b, pos)
+		}
+	}
+
+	// Verify exact ParentSpanID links for Turn 1 and Turn 2 children.
+	byID := make(map[string]ir.TraceSpan, len(sess.Spans))
+	for _, sp := range sess.Spans {
+		byID[sp.SpanID] = sp
+	}
+	if byID["span-round-1"].ParentSpanID != "span-turn-1" {
+		t.Fatalf("span-round-1.ParentSpanID=%q want span-turn-1", byID["span-round-1"].ParentSpanID)
+	}
+	r1Span := byID["span-round-1"]
+	thk1Span := byID["span-thinking-1"]
+	if r1Span.StartOffsetMs == nil || thk1Span.StartOffsetMs == nil || *thk1Span.StartOffsetMs != *r1Span.StartOffsetMs {
+		t.Fatalf("span-thinking-1.StartOffsetMs=%v want equal to span-round-1.StartOffsetMs=%v", thk1Span.StartOffsetMs, r1Span.StartOffsetMs)
+	}
+	if r1Span.EndOffsetMs == nil || thk1Span.EndOffsetMs == nil || *thk1Span.EndOffsetMs != *r1Span.EndOffsetMs {
+		t.Fatalf("span-thinking-1.EndOffsetMs=%v want equal to span-round-1.EndOffsetMs=%v", thk1Span.EndOffsetMs, r1Span.EndOffsetMs)
+	}
+	if thk1Span.DurationMs == nil || *thk1Span.DurationMs != (*thk1Span.EndOffsetMs-*thk1Span.StartOffsetMs) {
+		t.Fatalf("span-thinking-1.DurationMs=%v inconsistent with [%d, %d]", thk1Span.DurationMs, *thk1Span.StartOffsetMs, *thk1Span.EndOffsetMs)
+	}
+	if byID["span-tool-1"].ParentSpanID != "span-round-1" {
+		t.Fatalf("span-tool-1.ParentSpanID=%q want span-round-1", byID["span-tool-1"].ParentSpanID)
+	}
+	if byID["span-wait-1"].ParentSpanID != "span-turn-1" {
+		t.Fatalf("span-wait-1.ParentSpanID=%q want span-turn-1", byID["span-wait-1"].ParentSpanID)
+	}
+	if len(byID["span-wait-1"].DependencySpanIDs) != 1 || byID["span-wait-1"].DependencySpanIDs[0] != "span-tool-1" {
+		t.Fatalf("span-wait-1.DependencySpanIDs=%v want [span-tool-1]", byID["span-wait-1"].DependencySpanIDs)
+	}
+	if byID["span-round-3"].ParentSpanID != "span-turn-2" {
+		t.Fatalf("span-round-3.ParentSpanID=%q want span-turn-2", byID["span-round-3"].ParentSpanID)
+	}
+	if byID["span-tool-2"].ParentSpanID != "span-round-3" {
+		t.Fatalf("span-tool-2.ParentSpanID=%q want span-round-3", byID["span-tool-2"].ParentSpanID)
+	}
+	if byID["span-error-1"].ParentSpanID != "span-turn-2" {
+		t.Fatalf("span-error-1.ParentSpanID=%q want span-turn-2", byID["span-error-1"].ParentSpanID)
+	}
+}
+
+func TestFormatA_ChronologicalMultiTurnOrder(t *testing.T) {
+	root := t.TempDir()
+	cliDir := filepath.Join(root, "cli")
+	if err := os.MkdirAll(cliDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	metaJSON := `{
+		"session_id": "fa-multi-turn-1",
+		"cwd": "/tmp/demo",
+		"title": "Format A multi-turn check",
+		"created_at": "2026-12-24T01:00:00Z",
+		"updated_at": "2026-12-24T01:05:00Z",
+		"session_state": {
+			"rts_model_state": {
+				"model_info": {"model_id": "claude-opus-5.5", "context_window_tokens": 200000}
+			},
+			"conversation_metadata": {
+				"user_turn_metadatas": [
+					{"model": "claude-opus-5.5", "end_timestamp": "2026-12-24T01:01:00Z", "total_request_count": 1, "context_usage_percentage": 10.0, "message_ids": ["p1", "a1"]},
+					{"model": "claude-opus-5.5", "end_timestamp": "2026-12-24T01:05:00Z", "total_request_count": 1, "context_usage_percentage": 20.0, "message_ids": ["p2", "a2"]}
+				]
+			}
+		}
+	}`
+	eventsJSONL := strings.Join([]string{
+		`{"version":"v1","kind":"Prompt","data":{"message_id":"p1","meta":{"timestamp":1798074000},"content":[{"kind":"text","data":"Turn 1 prompt"}]}}`,
+		`{"version":"v1","kind":"AssistantMessage","data":{"message_id":"a1","content":[{"kind":"toolUse","data":{"toolUseId":"tu1","name":"shell","input":{"command":"go test ./..."}}}]}}`,
+		`{"version":"v1","kind":"ToolResults","data":{"message_id":"tr1","content":[{"kind":"toolResult","data":{"toolUseId":"tu1","status":"success","content":[{"kind":"text","data":"ok"}]}}]}}`,
+		`{"version":"v1","kind":"Prompt","data":{"message_id":"p2","meta":{"timestamp":1798074200},"content":[{"kind":"text","data":"Turn 2 prompt"}]}}`,
+		`{"version":"v1","kind":"AssistantMessage","data":{"message_id":"a2","content":[{"kind":"toolUse","data":{"toolUseId":"tu2","name":"read","input":{"path":"/tmp/demo/a.go"}}}]}}`,
+		`{"version":"v1","kind":"ToolResults","data":{"message_id":"tr2","content":[{"kind":"toolResult","data":{"toolUseId":"tu2","status":"success","content":[{"kind":"text","data":"package a"}]}}]}}`,
+	}, "\n") + "\n"
+
+	if err := os.WriteFile(filepath.Join(cliDir, "fa-multi-turn-1.json"), []byte(metaJSON), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "fa-multi-turn-1.jsonl"), []byte(eventsJSONL), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := New()
+	sums, err := ad.Discover([]string{root}, adapters.DefaultParseOptions())
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("Discover got %d, err=%v", len(sums), err)
+	}
+	sess, err := ad.Parse(sums[0], adapters.DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+
+	pos := assertStrictParentBeforeChildOrder(t, sess.Spans)
+	wantOrder := []string{"span-session", "span-turn-1", "span-round-1", "span-tool-1", "span-turn-2", "span-round-2", "span-tool-2"}
+	for i := 0; i < len(wantOrder)-1; i++ {
+		if pos[wantOrder[i]] >= pos[wantOrder[i+1]] {
+			t.Fatalf("Format A out-of-order: %s (%d) >= %s (%d); all=%v", wantOrder[i], pos[wantOrder[i]], wantOrder[i+1], pos[wantOrder[i+1]], pos)
+		}
+	}
+}
+
+func TestKiroRealCorpusReadOnlySmoke(t *testing.T) {
+	if os.Getenv("AGENT_XRAY_REAL_SMOKE") != "1" {
+		t.Skip("set AGENT_XRAY_REAL_SMOKE=1 to run read-only real-corpus check")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ad := New()
+	opts := adapters.DefaultParseOptions()
+	sums, err := ad.Discover(ad.DefaultRoots(home), opts)
+	if err != nil {
+		t.Fatalf("Discover real kiro failed: %v", err)
+	}
+	t.Logf("Kiro Discover: %d sessions", len(sums))
+
+	// Find largest Format B session and verify Turn 1 -> Round 1 -> Tools -> Turn 2 chronological order!
+	var largestB *ir.TraceSessionSummary
+	for i := range sums {
+		s := &sums[i]
+		if s.UpdatedAtISO == "" || s.SourceMtimeUnix <= 0 {
+			t.Errorf("summary %s missing UpdatedAtISO/SourceMtimeUnix: %+v", s.ID, *s)
+		}
+		if s.SourceFormat == ir.FormatDir && (largestB == nil || s.SourceSizeBytes > largestB.SourceSizeBytes) {
+			largestB = s
+		}
+	}
+	if largestB == nil {
+		t.Skip("no real Format B session found")
+	}
+
+	sess, err := ad.Parse(*largestB, opts)
+	if err != nil {
+		t.Fatalf("Parse real Format B %s failed: %v", largestB.ID, err)
+	}
+	pos := assertStrictParentBeforeChildOrder(t, sess.Spans)
+
+	byID := make(map[string]ir.TraceSpan, len(sess.Spans))
+	for _, sp := range sess.Spans {
+		byID[sp.SpanID] = sp
+	}
+	thinkingChecked := 0
+	for _, sp := range sess.Spans {
+		if sp.Kind != ir.SpanThinking {
+			continue
+		}
+		thinkingChecked++
+		parent, ok := byID[sp.ParentSpanID]
+		if !ok {
+			t.Fatalf("thinking span %s missing parent %q", sp.SpanID, sp.ParentSpanID)
+		}
+		if (parent.StartOffsetMs == nil) != (sp.StartOffsetMs == nil) ||
+			(parent.StartOffsetMs != nil && *parent.StartOffsetMs != *sp.StartOffsetMs) {
+			t.Fatalf("thinking span %s StartOffsetMs=%v != parent %s StartOffsetMs=%v",
+				sp.SpanID, sp.StartOffsetMs, parent.SpanID, parent.StartOffsetMs)
+		}
+	}
+	t.Logf("Verified %d SpanThinking spans match parent StartOffsetMs", thinkingChecked)
+
+	var first15 []string
+	for i := 0; i < len(sess.Spans) && i < 15; i++ {
+		sp := sess.Spans[i]
+		first15 = append(first15, sp.SpanID+"("+string(sp.Kind)+"->"+sp.ParentSpanID+")")
+	}
+	t.Logf("Real Format B %s: rounds=%d spans=%d first15=%v", sess.ID, len(sess.Rounds), len(sess.Spans), first15)
+
+	if posT1, ok1 := pos["span-turn-1"]; ok1 {
+		if posR1, okR1 := pos["span-round-1"]; okR1 {
+			if posT2, ok2 := pos["span-turn-2"]; ok2 {
+				if !(posT1 < posR1 && posR1 < posT2) {
+					t.Fatalf("real Format B Turn/Round out of order: turn1=%d round1=%d turn2=%d", posT1, posR1, posT2)
+				}
+				t.Logf("Verified real Format B order: span-turn-1(%d) < span-round-1(%d) < span-turn-2(%d)", posT1, posR1, posT2)
+			}
+		}
+	}
+}

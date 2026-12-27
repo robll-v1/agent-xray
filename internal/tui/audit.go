@@ -10,27 +10,34 @@ import (
 	"agent-xray/internal/ir"
 )
 
-const auditHeaderLines = 2 // row 0: frameless pane header, row 1: blank breathing line
+const (
+	auditHeaderLines = 2 // row 0: frameless pane header, row 1: blank breathing line
+	maxHotspotRows   = 12
+)
 
-type toolAssassin struct {
-	spanID    string
-	toolName  string
-	target    string
-	bytes     int64
-	estTokens *int64
-	roundIdx  *int
-}
+type auditItemKind int
 
-type auditFindingRange struct {
+const (
+	auditItemHotspot auditItemKind = iota
+	auditItemFinding
+)
+
+type auditItemRange struct {
+	itemIdx    int // unified selectable index: [0..H-1] hotspots, [H..H+F-1] findings
+	kind       auditItemKind
+	hotspotIdx int
 	findingIdx int
 	startLine  int // inclusive virtual line index inside auditDoc
 	endLine    int // exclusive virtual line index inside auditDoc
 }
 
 type auditDoc struct {
-	lines         []string
-	findingRanges []auditFindingRange
-	findingsCount int
+	lines        []string
+	items        []auditItemRange
+	hotspots     []hotspotRow
+	findings     []ir.DiagnosticFinding
+	hotspotCount int
+	findingCount int
 }
 
 func severityRank(s ir.Severity) int {
@@ -55,57 +62,212 @@ func sortedFindings(findings []ir.DiagnosticFinding) []ir.DiagnosticFinding {
 	return out
 }
 
-func topToolAssassins(spans []ir.TraceSpan, limit int) []toolAssassin {
-	out := make([]toolAssassin, 0, 16)
-	for _, sp := range spans {
-		if sp.Tool == nil || sp.Tool.OutputBytes == nil || *sp.Tool.OutputBytes <= 0 {
-			continue
-		}
-		target := sp.Tool.TargetPath
-		if target == "" {
-			target = sp.Tool.CommandSignature
-		}
-		if target == "" {
-			target = sp.Label
-		}
-		out = append(out, toolAssassin{
-			spanID:    sp.SpanID,
-			toolName:  sp.Tool.ToolName,
-			target:    cleanSingleLine(target),
-			bytes:     *sp.Tool.OutputBytes,
-			estTokens: sp.Tool.OutputEstimatedTokens,
-			roundIdx:  sp.RoundIndex,
-		})
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].bytes > out[j].bytes
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out
-}
-
-// buildAuditDoc builds the unified scrollable virtual line buffer containing:
-// 1) 诊断发现 (Findings) with exact line ranges,
-// 2) 大输出排行 (Top Tool Outputs), and
-// 3) 规则覆盖 (Rule Coverage) — separated by generous whitespace.
+// buildAuditDoc builds the unified scrollable virtual viewport for Tab 3 (热点 / Hotspots):
+// 1) pprof 风格热点排行 (m toggles Time <-> Bytes, Enter jumps to sample span in Timeline + Inspector)
+// 2) 诊断发现 (Findings, Enter jumps to offending span in Timeline + Inspector)
+// 3) 规则覆盖 (Rule Coverage Matrix — honest ran / partial / skipped).
 func (m *Model) buildAuditDoc(sess *ir.TraceSession, contentW int) auditDoc {
 	if sess == nil {
 		return auditDoc{}
 	}
+	profile := buildHotspotProfile(sess, m.hotspotMetric, maxHotspotRows)
 	findings := sortedFindings(sess.Findings)
-	assassins := topToolAssassins(sess.Spans, 10)
 	ruleStatuses := effectiveRuleStatuses(sess)
 
-	doc := auditDoc{
-		lines:         make([]string, 0, len(findings)*4+len(assassins)+len(ruleStatuses)+14),
-		findingRanges: make([]auditFindingRange, 0, len(findings)),
-		findingsCount: len(findings),
+	totalSelectable := len(profile.rows) + len(findings)
+	selIdx := 0
+	if totalSelectable > 0 {
+		selIdx = clampInt(m.auditCursor, 0, totalSelectable-1)
 	}
 
-	// Section 1: 诊断发现 (Findings).
-	findingsHdr := m.theme.FooterKey.Render(m.tr("诊断发现", "Findings")) + "  " +
+	doc := auditDoc{
+		lines:        make([]string, 0, len(profile.rows)+len(findings)*4+len(ruleStatuses)+18),
+		items:        make([]auditItemRange, 0, totalSelectable),
+		hotspots:     profile.rows,
+		findings:     findings,
+		hotspotCount: len(profile.rows),
+		findingCount: len(findings),
+	}
+
+	// =========================================================================
+	// Section 1: pprof 风格热点排行 (Hotspots — m toggles Time <-> Bytes)
+	// =========================================================================
+	modeChip := m.theme.LaneFresh.Render(m.hotspotMetric.label(m.isZH()))
+	hotHdr := m.theme.FooterKey.Render(m.tr("热点排行", "pprof Hotspots")) + "  " +
+		modeChip + "  " +
+		m.theme.FooterDesc.Render(m.tr("m 切换耗时/体积 · enter 跳转时间轴", "m toggle time/bytes · enter jump"))
+	doc.lines = append(doc.lines, padRight(hotHdr, contentW))
+	doc.lines = append(doc.lines, "")
+
+	if !profile.measured || len(profile.rows) == 0 {
+		if m.hotspotMetric == HotspotTime {
+			doc.lines = append(doc.lines, "  "+m.theme.Muted.Render(m.tr(
+				"当前会话未记录有效耗时遥测（按 m 切换按输出体积排行）。",
+				"No duration telemetry recorded (press m to inspect Output Bytes hotspots).",
+			)))
+		} else {
+			doc.lines = append(doc.lines, "  "+m.theme.Muted.Render(m.tr(
+				"当前会话未记录工具输出体积遥测（按 m 切换按耗时排行）。",
+				"No tool output byte telemetry recorded (press m to inspect Time hotspots).",
+			)))
+		}
+	} else {
+		// Responsive tabular pprof columns:
+		// cursor(2) + flat(9) + flat%(7) + sum%(7) + cum(9) + cnt(5) + bar(barW) + frame(rem)
+		const (
+			flatW = 10
+			pctW  = 6
+			sumW  = 6
+			cumW  = 10
+			cntW  = 4
+		)
+		showSum := contentW >= 86
+		showCum := contentW >= 72
+		barW := 0
+		if contentW >= 96 {
+			barW = clampInt(contentW/7, 8, 18)
+		} else if contentW >= 78 {
+			barW = 8
+		}
+
+		// Header line.
+		var hh strings.Builder
+		hh.WriteString("  ")
+		hh.WriteString(padLeft(m.tr("独占(flat)", "FLAT"), flatW))
+		hh.WriteString("  ")
+		hh.WriteString(padLeft(m.tr("占比", "FLAT%"), pctW))
+		if showSum {
+			hh.WriteString("  ")
+			hh.WriteString(padLeft(m.tr("累计", "SUM%"), sumW))
+		}
+		if showCum {
+			hh.WriteString("  ")
+			hh.WriteString(padLeft(m.tr("含子(cum)", "CUM"), cumW))
+		}
+		hh.WriteString("  ")
+		hh.WriteString(padLeft(m.tr("次数", "CNT"), cntW))
+		if barW > 0 {
+			hh.WriteString("  ")
+			hh.WriteString(padRight(m.tr("比例", "RATIO"), barW))
+		}
+		hh.WriteString("  ")
+		hh.WriteString(m.tr("调用帧", "FRAME"))
+		doc.lines = append(doc.lines, m.theme.Dim.Render(padRight(hh.String(), contentW)))
+
+		maxFlat := profile.rows[0].flat
+		if maxFlat <= 0 {
+			maxFlat = 1
+		}
+
+		for i, hr := range profile.rows {
+			startLine := len(doc.lines)
+			itemIdx := i
+			selected := totalSelectable > 0 && itemIdx == selIdx
+			bg := ColorSelectBg
+			spBg := withRowBg(lipgloss.NewStyle(), bg, selected)
+
+			var cursor string
+			if selected {
+				cursor = withRowBg(m.theme.Primary, bg, true).Render("▸") + spBg.Render(" ")
+			} else {
+				cursor = "  "
+			}
+
+			flatVal := hr.flat
+			cumVal := hr.cum
+			var flatStr, cumStr string
+			if m.hotspotMetric == HotspotBytes {
+				flatStr = FormatBytes(&flatVal)
+				cumStr = FormatBytes(&cumVal)
+			} else {
+				flatStr = FormatDuration(&flatVal)
+				cumStr = FormatDuration(&cumVal)
+			}
+			fp := hr.flatPct
+			sp := hr.sumPct
+			flatPctStr := FormatPercent(&fp)
+			sumPctStr := FormatPercent(&sp)
+			cntStr := fmt.Sprintf("%dx", hr.count)
+
+			flatStyle := withRowBg(m.theme.KPIValue, bg, selected)
+			if selected {
+				flatStyle = lipgloss.NewStyle().Foreground(ColorPrimary).Background(bg)
+			}
+			pctStyle := withRowBg(m.theme.Text, bg, selected)
+			if hr.flatPct >= 0.40 {
+				pctStyle = withRowBg(m.theme.SevWarning, bg, selected)
+			}
+			mutedStyle := withRowBg(m.theme.Muted, bg, selected)
+			dimStyle := withRowBg(m.theme.Dim, bg, selected)
+			tagStyle := withRowBg(lipgloss.NewStyle().Foreground(hr.color), bg, selected)
+
+			var row strings.Builder
+			row.WriteString(cursor)
+			row.WriteString(flatStyle.Render(padLeft(flatStr, flatW)))
+			row.WriteString(spBg.Render("  "))
+			row.WriteString(pctStyle.Render(padLeft(flatPctStr, pctW)))
+			if showSum {
+				row.WriteString(spBg.Render("  "))
+				row.WriteString(dimStyle.Render(padLeft(sumPctStr, sumW)))
+			}
+			if showCum {
+				row.WriteString(spBg.Render("  "))
+				row.WriteString(mutedStyle.Render(padLeft(cumStr, cumW)))
+			}
+			row.WriteString(spBg.Render("  "))
+			row.WriteString(mutedStyle.Render(padLeft(cntStr, cntW)))
+
+			if barW > 0 {
+				row.WriteString(spBg.Render("  "))
+				fill := int(float64(hr.flat) / float64(maxFlat) * float64(barW))
+				if fill < 1 && hr.flat > 0 {
+					fill = 1
+				}
+				if fill > barW {
+					fill = barW
+				}
+				row.WriteString(tagStyle.Render(strings.Repeat("━", fill)))
+				if remBar := barW - fill; remBar > 0 {
+					row.WriteString(spBg.Render(strings.Repeat(" ", remBar)))
+				}
+			}
+
+			row.WriteString(spBg.Render("  "))
+			row.WriteString(tagStyle.Render(padRight(hr.kindTag, 3)))
+			row.WriteString(spBg.Render(" "))
+
+			usedW := visualWidth(row.String())
+			frameBudget := maxInt(4, contentW-usedW)
+			frameStyle := m.theme.Text
+			if selected {
+				frameStyle = lipgloss.NewStyle().Foreground(ColorPrimary).Background(bg)
+			}
+			row.WriteString(frameStyle.Render(padRight(truncateVisual(hr.frameLabel, frameBudget), frameBudget)))
+
+			lineStr := row.String()
+			if w := visualWidth(lineStr); w < contentW {
+				lineStr += spBg.Render(strings.Repeat(" ", contentW-w))
+			}
+			doc.lines = append(doc.lines, padRight(lineStr, contentW))
+			doc.items = append(doc.items, auditItemRange{
+				itemIdx:    itemIdx,
+				kind:       auditItemHotspot,
+				hotspotIdx: i,
+				findingIdx: -1,
+				startLine:  startLine,
+				endLine:    len(doc.lines),
+			})
+		}
+	}
+
+	// Generous breathing whitespace before Section 2.
+	doc.lines = append(doc.lines, "")
+	doc.lines = append(doc.lines, "")
+
+	// =========================================================================
+	// Section 2: 诊断发现 (Findings)
+	// =========================================================================
+	findingsHdr := m.theme.FooterKey.Render(fmt.Sprintf("%s (%d)", m.tr("诊断发现", "Findings"), len(findings))) + "  " +
 		m.theme.FooterDesc.Render(m.tr("j/k 移动 · enter 跳转详情", "j/k nav · enter inspect"))
 	doc.lines = append(doc.lines, padRight(findingsHdr, contentW))
 	doc.lines = append(doc.lines, "")
@@ -116,12 +278,11 @@ func (m *Model) buildAuditDoc(sess *ir.TraceSession, contentW int) auditDoc {
 			"No findings triggered by evaluated rules (check Rule Coverage below).",
 		)))
 	} else {
-		selIdx := clampInt(m.auditCursor, 0, len(findings)-1)
 		wrapW := maxInt(12, contentW-6)
-
 		for i, f := range findings {
 			startLine := len(doc.lines)
-			selected := i == selIdx
+			itemIdx := len(profile.rows) + i
+			selected := totalSelectable > 0 && itemIdx == selIdx
 			bg := ColorSelectBg
 			spBg := withRowBg(lipgloss.NewStyle(), bg, selected)
 
@@ -200,7 +361,6 @@ func (m *Model) buildAuditDoc(sess *ir.TraceSession, contentW int) auditDoc {
 			}
 			doc.lines = append(doc.lines, padRight(rowStr, contentW))
 
-			// Selected finding expands with airy indentation underneath.
 			if selected {
 				if right != "" && contentW-rightW-2 < minLeft {
 					var plainRight []string
@@ -219,7 +379,7 @@ func (m *Model) buildAuditDoc(sess *ir.TraceSession, contentW int) auditDoc {
 				}
 				hint := strings.TrimSpace(f.RemediationHint)
 				if hint == "" {
-					hint = m.tr("按 enter 跳转到对应瀑布区间并打开详情。", "Press enter to inspect the offending span in Waterfall.")
+					hint = m.tr("按 enter 跳转到对应时间轴区间并打开详情。", "Press enter to inspect the offending span in Timeline.")
 				}
 				wrappedHint := wrapVisualLines(hint, maxInt(10, wrapW-2), 3)
 				for wi, wl := range wrappedHint {
@@ -231,27 +391,24 @@ func (m *Model) buildAuditDoc(sess *ir.TraceSession, contentW int) auditDoc {
 				}
 			}
 
-			endLine := len(doc.lines)
-			doc.findingRanges = append(doc.findingRanges, auditFindingRange{
+			doc.items = append(doc.items, auditItemRange{
+				itemIdx:    itemIdx,
+				kind:       auditItemFinding,
+				hotspotIdx: -1,
 				findingIdx: i,
 				startLine:  startLine,
-				endLine:    endLine,
+				endLine:    len(doc.lines),
 			})
 		}
 	}
 
-	// Generous breathing space before Section 2.
+	// Generous breathing whitespace before Section 3.
 	doc.lines = append(doc.lines, "")
 	doc.lines = append(doc.lines, "")
 
-	// Section 2: 大输出排行 (Top Tool Outputs).
-	doc.lines = append(doc.lines, m.renderAssassinsSection(assassins, contentW)...)
-
-	// Generous breathing space before Section 3.
-	doc.lines = append(doc.lines, "")
-	doc.lines = append(doc.lines, "")
-
-	// Section 3: 规则覆盖 (Rule Coverage).
+	// =========================================================================
+	// Section 3: 规则覆盖矩阵 (Rule Coverage)
+	// =========================================================================
 	doc.lines = append(doc.lines, m.renderRuleCoverageSection(ruleStatuses, contentW)...)
 
 	return doc
@@ -271,13 +428,13 @@ func (m *Model) scrollAudit(delta int, isPageOrWheel bool, contentW, paneH int) 
 	}
 
 	if delta > 0 {
-		if len(doc.findingRanges) > 0 && m.auditCursor < len(doc.findingRanges)-1 {
-			curRange := doc.findingRanges[clampInt(m.auditCursor, 0, len(doc.findingRanges)-1)]
+		if len(doc.items) > 0 && m.auditCursor < len(doc.items)-1 {
+			curRange := doc.items[clampInt(m.auditCursor, 0, len(doc.items)-1)]
 			if m.auditScroll <= curRange.endLine {
 				m.auditCursor++
 				doc = m.buildAuditDoc(m.currentSession, contentW)
 				maxScroll = maxInt(0, len(doc.lines)-availH)
-				nr := doc.findingRanges[m.auditCursor]
+				nr := doc.items[clampInt(m.auditCursor, 0, len(doc.items)-1)]
 				if nr.endLine > m.auditScroll+availH {
 					m.auditScroll = clampInt(nr.endLine-availH, 0, maxScroll)
 				}
@@ -292,9 +449,9 @@ func (m *Model) scrollAudit(delta int, isPageOrWheel bool, contentW, paneH int) 
 	}
 
 	if delta < 0 {
-		if len(doc.findingRanges) > 0 {
-			curIdx := clampInt(m.auditCursor, 0, len(doc.findingRanges)-1)
-			curRange := doc.findingRanges[curIdx]
+		if len(doc.items) > 0 {
+			curIdx := clampInt(m.auditCursor, 0, len(doc.items)-1)
+			curRange := doc.items[curIdx]
 			if m.auditScroll > curRange.startLine {
 				m.auditScroll = clampInt(m.auditScroll+delta, 0, maxScroll)
 				return
@@ -303,7 +460,7 @@ func (m *Model) scrollAudit(delta int, isPageOrWheel bool, contentW, paneH int) 
 				m.auditCursor--
 				doc = m.buildAuditDoc(m.currentSession, contentW)
 				maxScroll = maxInt(0, len(doc.lines)-availH)
-				nr := doc.findingRanges[m.auditCursor]
+				nr := doc.items[clampInt(m.auditCursor, 0, len(doc.items)-1)]
 				if nr.startLine < m.auditScroll {
 					m.auditScroll = clampInt(nr.startLine, 0, maxScroll)
 				}
@@ -319,12 +476,12 @@ func (m *Model) jumpAuditEdge(toBottom bool, contentW, paneH int) {
 		return
 	}
 	availH := maxInt(1, paneH-auditHeaderLines)
-	findings := sortedFindings(m.currentSession.Findings)
+	doc := m.buildAuditDoc(m.currentSession, contentW)
 	if toBottom {
-		if len(findings) > 0 {
-			m.auditCursor = len(findings) - 1
+		if len(doc.items) > 0 {
+			m.auditCursor = len(doc.items) - 1
+			doc = m.buildAuditDoc(m.currentSession, contentW)
 		}
-		doc := m.buildAuditDoc(m.currentSession, contentW)
 		m.auditScroll = maxInt(0, len(doc.lines)-availH)
 		return
 	}
@@ -336,12 +493,14 @@ func (m *Model) renderAuditView(width, height int) string {
 	padH := panePadH(width)
 	contentW := paneContentWidth(width)
 	availH := maxInt(1, height-auditHeaderLines)
-	title := m.tr("体检", "Audit")
+	title := m.tr("热点与体检", "Hotspots & Audit")
 
 	if m.currentSession == nil {
-		msg := m.tr("选择一个会话以执行浪费与死循环体检。", "Select a session to run Waste & Loop Audit.")
+		msg := m.tr("按 Esc 返回会话列表，选择一个会话查看 pprof 热点与体检。", "Press Esc to return to Sessions and inspect pprof Hotspots & Audit.")
 		if m.loadingSessions {
 			msg = m.tr("正在扫描本机日志…", "Scanning local agent logs…")
+		} else if m.loadingSessionID != "" {
+			msg = m.tr("正在解析…", "Loading session…")
 		}
 		return m.theme.renderFramelessPane(title, "", []string{m.theme.Muted.Render(msg)}, width, height, padH, m.focus == FocusMain)
 	}
@@ -355,80 +514,26 @@ func (m *Model) renderAuditView(width, height int) string {
 		}
 	}
 
-	if len(sess.Findings) > 0 {
-		m.auditCursor = clampInt(m.auditCursor, 0, len(sess.Findings)-1)
+	doc := m.buildAuditDoc(sess, contentW)
+	if len(doc.items) > 0 {
+		m.auditCursor = clampInt(m.auditCursor, 0, len(doc.items)-1)
 	} else {
 		m.auditCursor = 0
 	}
 
-	doc := m.buildAuditDoc(sess, contentW)
 	maxScroll := maxInt(0, len(doc.lines)-availH)
 	m.auditScroll = clampInt(m.auditScroll, 0, maxScroll)
 	viewLines := doc.lines[m.auditScroll:minInt(len(doc.lines), m.auditScroll+availH)]
 
 	var meta string
 	if m.isZH() {
-		meta = m.theme.Muted.Render(fmt.Sprintf("%d 发现 · %d 跳过 · %d/%d",
-			len(sess.Findings), skippedCount, m.auditScroll+1, maxInt(1, len(doc.lines))))
+		meta = m.theme.Muted.Render(fmt.Sprintf("%s · %d 热点 · %d 发现 · %d 跳过 · %d/%d",
+			m.hotspotMetric.shortLabel(true), doc.hotspotCount, len(sess.Findings), skippedCount, m.auditScroll+1, maxInt(1, len(doc.lines))))
 	} else {
-		meta = m.theme.Muted.Render(fmt.Sprintf("%d findings · %d skipped · %d/%d",
-			len(sess.Findings), skippedCount, m.auditScroll+1, maxInt(1, len(doc.lines))))
+		meta = m.theme.Muted.Render(fmt.Sprintf("%s · %d hot · %d findings · %d skipped · %d/%d",
+			m.hotspotMetric.shortLabel(false), doc.hotspotCount, len(sess.Findings), skippedCount, m.auditScroll+1, maxInt(1, len(doc.lines))))
 	}
 	return m.theme.renderFramelessPane(title, meta, viewLines, width, height, padH, m.focus == FocusMain)
-}
-
-func (m *Model) renderAssassinsSection(assassins []toolAssassin, width int) []string {
-	lines := make([]string, 0, len(assassins)+3)
-	hdr := m.theme.FooterKey.Render(m.tr("大输出排行", "Top Tool Outputs")) + "  " +
-		m.theme.FooterDesc.Render(m.tr("字节 / ~估算 token", "bytes / ~est tok"))
-	lines = append(lines, padRight(hdr, width))
-	lines = append(lines, "")
-
-	if len(assassins) == 0 {
-		lines = append(lines, "  "+m.theme.Muted.Render(m.tr("当前会话未记录工具输出字节遥测。", "No tool output byte telemetry recorded.")))
-		return lines
-	}
-
-	maxBytes := assassins[0].bytes
-	if maxBytes <= 0 {
-		maxBytes = 1
-	}
-
-	barW := clampInt(width/5, 4, 16)
-	bytesW := 10
-	estW := 9
-	rankW := 3
-	nameW := maxInt(8, width-rankW-barW-bytesW-estW-4)
-
-	for i, a := range assassins {
-		b := a.bytes
-		fill := int(float64(a.bytes) / float64(maxBytes) * float64(barW))
-		if fill < 1 {
-			fill = 1
-		}
-		barColor := ColorCacheBreak
-		if a.bytes >= 131072 {
-			barColor = ColorCritical
-		} else if a.bytes < 32768 {
-			barColor = ColorFreshInput
-		}
-		// Clean thin horizontal bar floating in pure whitespace (zero background noise).
-		bar := lipgloss.NewStyle().Foreground(barColor).Render(strings.Repeat("━", fill)) +
-			strings.Repeat(" ", maxInt(0, barW-fill))
-
-		label := a.toolName
-		if a.target != "" && a.target != a.toolName {
-			label += " " + a.target
-		}
-		estStr := FormatTokensQualified(a.estTokens, false, true)
-		row := m.theme.Dim.Render(padLeft(fmt.Sprintf("%d", i+1), rankW)) + " " +
-			m.theme.Text.Render(padRight(label, nameW)) + " " +
-			bar + " " +
-			m.theme.KPIValue.Render(padLeft(FormatBytes(&b), bytesW)) + " " +
-			m.theme.Muted.Render(padLeft(estStr, estW))
-		lines = append(lines, padRight(row, width))
-	}
-	return lines
 }
 
 func (m *Model) renderRuleCoverageSection(statuses []ir.RuleEvaluationStatus, width int) []string {
@@ -449,8 +554,6 @@ func (m *Model) renderRuleCoverageSection(statuses []ir.RuleEvaluationStatus, wi
 	lines = append(lines, padRight(hdr, width))
 	lines = append(lines, "")
 
-	// Separate clean RAN rules (which fit in an airy 2-column grid on wide screens)
-	// from Skipped / Partial rules (which keep full-width rows so missing gap codes are never clipped).
 	var ranRules []ir.RuleEvaluationStatus
 	var gapRules []ir.RuleEvaluationStatus
 	for _, rs := range statuses {
@@ -518,14 +621,17 @@ func (m *Model) renderRuleCoverageSection(statuses []ir.RuleEvaluationStatus, wi
 		}
 	}
 
-	// Render Skipped / Partial rules on full-width rows (explicitly NEVER report "0 findings" for skipped rules).
 	for _, rs := range gapRules {
 		var glyph, statusTag, detail string
 		switch rs.Status {
 		case ir.RuleStatusPartialCoverage:
 			glyph = m.theme.SevWarning.Render("!")
 			statusTag = m.theme.SevWarning.Render(m.tr("部分", "partial"))
-			detail = m.theme.Muted.Render(fmt.Sprintf("%d · %s", rs.FindingCount, joinGapCodes(rs.MissingGaps)))
+			if gapText := joinGapCodes(rs.MissingGaps); gapText != "" {
+				detail = m.theme.Muted.Render(fmt.Sprintf("%d · %s", rs.FindingCount, gapText))
+			} else {
+				detail = m.theme.Muted.Render(fmt.Sprintf("%d", rs.FindingCount))
+			}
 		case ir.RuleStatusSkippedCoverageGap:
 			glyph = m.theme.SevCritical.Render("×")
 			statusTag = m.theme.SevCritical.Render(m.tr("已跳过", "skipped"))
@@ -535,7 +641,7 @@ func (m *Model) renderRuleCoverageSection(statuses []ir.RuleEvaluationStatus, wi
 			}
 			detail = m.theme.Muted.Render(gapText)
 		default:
-			glyph = m.theme.LaneUnknown.Render("◌")
+			glyph = m.theme.LaneUnknown.Render("·")
 			statusTag = m.theme.Muted.Render(m.tr("未知", "unknown"))
 			detail = m.theme.Dim.Render("—")
 		}

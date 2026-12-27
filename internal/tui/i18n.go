@@ -235,3 +235,24 @@ func formatCoverageGapBannerLocalized(gaps []ir.CoverageGap, zh bool) string {
 	}
 	return fmt.Sprintf("note: gaps %s +%d more", strings.Join(codes[:maxShow], ", "), len(codes)-maxShow)
 }
+
+func severityVerdictPrefix(s ir.Severity, zh bool) string {
+	if zh {
+		switch s {
+		case ir.SeverityCritical:
+			return "× 严重: "
+		case ir.SeverityWarning:
+			return "! 警告: "
+		default:
+			return "· 提示: "
+		}
+	}
+	switch s {
+	case ir.SeverityCritical:
+		return "× Critical: "
+	case ir.SeverityWarning:
+		return "! Warning: "
+	default:
+		return "· Info: "
+	}
+}

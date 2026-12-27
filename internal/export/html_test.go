@@ -389,3 +389,112 @@ func TestRenderHTMLWithOptionsEmptyLangDefaultsToZHAndRedactionOff(t *testing.T)
 		}
 	}
 }
+
+func TestRenderHTMLStoryTopFilesAndHotspotsCraft(t *testing.T) {
+	sess, secret, _ := buildRichTestSession()
+	// Add model round + read/edit tool spans to populate Story, Top Touched Files, and Time/Bytes Hotspots.
+	sess.Spans = append(sess.Spans,
+		ir.TraceSpan{
+			SpanID:        "r0",
+			ClockDomainID: "root",
+			Kind:          ir.SpanModelRound,
+			RoundIndex:    ir.IntPtr(0),
+			StartOffsetMs: ir.Int64Ptr(0),
+			EndOffsetMs:   ir.Int64Ptr(2_400),
+			DurationMs:    ir.Int64Ptr(2_400),
+			Outcome:       ir.OutcomeSucceeded,
+		},
+		ir.TraceSpan{
+			SpanID:        "tc-read-1",
+			ParentSpanID:  "r0",
+			ClockDomainID: "root",
+			Kind:          ir.SpanToolCall,
+			RoundIndex:    ir.IntPtr(0),
+			StartOffsetMs: ir.Int64Ptr(2_400),
+			EndOffsetMs:   ir.Int64Ptr(2_600),
+			DurationMs:    ir.Int64Ptr(200),
+			Outcome:       ir.OutcomeSucceeded,
+			Tool: &ir.ToolSpanDetail{
+				ToolName:     "Read",
+				ToolCategory: ir.ToolRead,
+				TargetPath:   "/Users/alice/work/repo/pkg/engine/state.go",
+				OutputBytes:  ir.Int64Ptr(18 * 1024),
+			},
+		},
+		ir.TraceSpan{
+			SpanID:        "tc-edit-1",
+			ParentSpanID:  "r0",
+			ClockDomainID: "root",
+			Kind:          ir.SpanToolCall,
+			RoundIndex:    ir.IntPtr(0),
+			StartOffsetMs: ir.Int64Ptr(2_600),
+			EndOffsetMs:   ir.Int64Ptr(2_900),
+			DurationMs:    ir.Int64Ptr(300),
+			Outcome:       ir.OutcomeSucceeded,
+			Tool: &ir.ToolSpanDetail{
+				ToolName:     "Edit",
+				ToolCategory: ir.ToolWriteEdit,
+				TargetPath:   "/Users/alice/work/repo/pkg/engine/worker.go",
+				OutputBytes:  ir.Int64Ptr(96),
+			},
+		},
+	)
+	diagnostics.Analyze(sess)
+
+	opts := redact.Options{RedactSecrets: true, MaskHomeDir: true, HomeDir: "/Users/alice"}
+
+	rawZH, err := RenderHTML(sess, opts)
+	if err != nil {
+		t.Fatalf("RenderHTML(zh) failed: %v", err)
+	}
+	docZH := string(rawZH)
+
+	for _, forbidden := range []string{"<script", "ZgotmplZ", "NaN", "Inf", secret, "/Users/alice"} {
+		if strings.Contains(docZH, forbidden) {
+			t.Fatalf("ZH HTML contains forbidden token %q", forbidden)
+		}
+	}
+	for _, want := range []string{
+		"会话故事与活跃耗时",
+		"高频触达文件",
+		"性能与体积热点 (pprof)",
+		"耗时热点 (Time)",
+		"输出体积热点 (Bytes)",
+		"engine/worker.go",
+		"engine/state.go",
+		"llm:gpt-5",
+		"rd:engine/state.go",
+		"wr:engine/worker.go",
+		`class="bar-fill bar-time"`,
+		`class="bar-fill bar-bytes"`,
+		`style="width: 100.0%"`,
+	} {
+		if !strings.Contains(docZH, want) {
+			t.Errorf("expected ZH HTML to contain %q", want)
+		}
+	}
+
+	rawEN, err := RenderHTMLWithOptions(sess, RenderOptions{Redact: opts, Lang: "en"})
+	if err != nil {
+		t.Fatalf("RenderHTMLWithOptions(en) failed: %v", err)
+	}
+	docEN := string(rawEN)
+	for _, forbidden := range []string{"<script", "ZgotmplZ", "NaN", "Inf", secret, "/Users/alice"} {
+		if strings.Contains(docEN, forbidden) {
+			t.Fatalf("EN HTML contains forbidden token %q", forbidden)
+		}
+	}
+	for _, want := range []string{
+		"Session Story &amp; Active Time",
+		"Top Touched Files",
+		"pprof Hotspot Breakdown",
+		"Time Hotspots (Time)",
+		"Output Bloat Hotspots (Bytes)",
+		"engine/worker.go",
+		"llm:gpt-5",
+	} {
+		if !strings.Contains(docEN, want) {
+			t.Errorf("expected EN HTML to contain %q", want)
+		}
+	}
+}

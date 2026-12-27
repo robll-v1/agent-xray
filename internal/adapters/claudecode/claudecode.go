@@ -436,7 +436,7 @@ func scanSummary(path, parentSessionID, indexTitle string, opts adapters.ParseOp
 						}
 					}
 					if rec.Type == "user" && rec.Message != nil && title == "" && !rec.IsCompactSummary {
-						if txt := extractHumanPromptText(rec.Message.Content); txt != "" {
+						if txt := sourceutil.CleanTitleText(extractHumanPromptText(rec.Message.Content)); txt != "" {
 							title = txt
 						}
 					}
@@ -471,8 +471,9 @@ func scanSummary(path, parentSessionID, indexTitle string, opts adapters.ParseOp
 		}
 	}
 
+	title = sourceutil.CleanTitleText(title)
 	if title == "" && lastPrompt != "" {
-		title = lastPrompt
+		title = sourceutil.CleanTitleText(lastPrompt)
 	}
 	if title != "" {
 		titleOpts := opts
@@ -489,11 +490,14 @@ func scanSummary(path, parentSessionID, indexTitle string, opts adapters.ParseOp
 	}
 	if !latestTS.IsZero() {
 		updatedISO = latestTS.UTC().Format(time.RFC3339Nano)
+	} else if startedISO != "" {
+		updatedISO = startedISO
 	} else {
 		updatedISO = info.ModTime().UTC().Format(time.RFC3339Nano)
-		if startedISO == "" {
-			startedISO = updatedISO
-		}
+		startedISO = updatedISO
+	}
+	if startedISO == "" {
+		startedISO = updatedISO
 	}
 	if !earliestTS.IsZero() && !latestTS.IsZero() {
 		d := latestTS.Sub(earliestTS).Milliseconds()
@@ -537,6 +541,8 @@ func scanSummary(path, parentSessionID, indexTitle string, opts adapters.ParseOp
 
 // mergedAssistant deduplicates streaming assistant frames sharing message.id.
 type mergedAssistant struct {
+	seq               int
+	roundIdx          int
 	key               string
 	domainID          string
 	turnSpanID        string
@@ -586,6 +592,7 @@ type parsedToolResult struct {
 }
 
 type parsedTurn struct {
+	seq        int
 	turnID     string
 	spanID     string
 	domainID   string
@@ -596,6 +603,8 @@ type parsedTurn struct {
 }
 
 type parsedCompaction struct {
+	seq             int
+	compIdx         int
 	afterRoundCount int // number of rounds already seen before this compaction
 	domainID        string
 	turnSpanID      string
@@ -624,8 +633,9 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 	var (
 		nativeID     = summary.NativeSessionID
 		cwd          = summary.CWD
-		title        = summary.Title
+		title        = sourceutil.CleanTitleText(summary.Title)
 		lastPrompt   string
+		eventSeq     int
 		modelsSeen   = make(map[string]struct{})
 		models       []string
 		latestReqMod string
@@ -703,12 +713,18 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 		})
 	}
 
+	nextSeq := func() int {
+		eventSeq++
+		return eventSeq
+	}
+
 	ensureTurn := func(domID string, ts time.Time, ref *ir.SourceByteRef) *parsedTurn {
 		if t, ok := curTurnByDomain[domID]; ok && t != nil {
 			return t
 		}
 		idx := len(turns) + 1
 		t := &parsedTurn{
+			seq:       nextSeq(),
 			turnID:    fmt.Sprintf("turn-%d", idx),
 			spanID:    fmt.Sprintf("span-turn-%d", idx),
 			domainID:  domID,
@@ -838,6 +854,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 								turnSpanID = t.spanID
 							}
 							compactions = append(compactions, &parsedCompaction{
+								seq:             nextSeq(),
 								afterRoundCount: len(assistants),
 								domainID:        domID,
 								turnSpanID:      turnSpanID,
@@ -856,6 +873,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 								turnSpanID = t.spanID
 							}
 							compactions = append(compactions, &parsedCompaction{
+								seq:             nextSeq(),
 								afterRoundCount: len(assistants),
 								domainID:        domID,
 								turnSpanID:      turnSpanID,
@@ -873,6 +891,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 									turnSpanID = t.spanID
 								}
 								compactions = append(compactions, &parsedCompaction{
+									seq:             nextSeq(),
 									afterRoundCount: len(assistants),
 									domainID:        domID,
 									turnSpanID:      turnSpanID,
@@ -969,12 +988,13 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							}
 						} else if rec.Message != nil {
 							promptText := extractHumanPromptText(rec.Message.Content)
-							if promptText != "" && title == "" {
-								title = promptText
+							if cleaned := sourceutil.CleanTitleText(promptText); cleaned != "" && title == "" {
+								title = cleaned
 							}
 							idx := len(turns) + 1
 							refCopy := ref
 							t := &parsedTurn{
+								seq:        nextSeq(),
 								turnID:     fmt.Sprintf("turn-%d", idx),
 								spanID:     fmt.Sprintf("span-turn-%d", idx),
 								domainID:   domID,
@@ -1011,6 +1031,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 								anchorTS = latestReqTS
 							}
 							ma = &mergedAssistant{
+								seq:               nextSeq(),
 								key:               msgKey,
 								domainID:          domID,
 								turnSpanID:        turn.spanID,
@@ -1121,8 +1142,9 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 		}
 	}
 
+	title = sourceutil.CleanTitleText(title)
 	if title == "" && lastPrompt != "" {
-		title = lastPrompt
+		title = sourceutil.CleanTitleText(lastPrompt)
 	}
 	if title != "" {
 		titleOpts := opts
@@ -1242,51 +1264,72 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 		TerminalObserved: true,
 	})
 
-	// Build turn spans.
+	// Group rounds and compactions under their enclosing turns in exact chronological
+	// sequence order so spans obey Session -> Turn k -> Turn k's rounds/tools/compactions -> Turn k+1.
+	type turnChild struct {
+		seq        int
+		assistant  *mergedAssistant
+		compaction *parsedCompaction
+	}
+	type sessionEntry struct {
+		seq        int
+		turn       *parsedTurn
+		compaction *parsedCompaction
+	}
+
+	turnSpanExists := make(map[string]bool, len(turns))
+	sessionEntries := make([]sessionEntry, 0, len(turns)+len(compactions))
 	for _, t := range turns {
-		sOff := offsetOf(t.domainID, t.startTS)
-		eOff := offsetOf(t.domainID, t.endTS)
-		var dur *int64
-		if sOff != nil && eOff != nil {
-			d := *eOff - *sOff
-			if d >= 0 {
-				dur = &d
-			}
-		}
-		var wall string
-		if !t.startTS.IsZero() {
-			wall = t.startTS.UTC().Format(time.RFC3339Nano)
-		}
-		preview := ""
-		if t.promptText != "" {
-			preview = sourceutil.FormatPreview(t.promptText, opts, redactionCounts)
-		}
-		spans = append(spans, ir.TraceSpan{
-			SpanID:           t.spanID,
-			ParentSpanID:     "span-session",
-			ClockDomainID:    t.domainID,
-			Kind:             ir.SpanTurn,
-			Label:            "Turn " + strings.TrimPrefix(t.turnID, "turn-"),
-			StartOffsetMs:    sOff,
-			EndOffsetMs:      eOff,
-			DurationMs:       dur,
-			WallStartISO:     wall,
-			Outcome:          ir.OutcomeSucceeded,
-			TextPreview:      preview,
-			StartObserved:    true,
-			TerminalObserved: true,
-			SourceRef:        t.sourceRef,
+		turnSpanExists[t.spanID] = true
+		sessionEntries = append(sessionEntries, sessionEntry{
+			seq:  t.seq,
+			turn: t,
 		})
+	}
+
+	childrenByTurn := make(map[string][]turnChild, len(turns))
+	for i, ma := range assistants {
+		ma.roundIdx = i
+		childrenByTurn[ma.turnSpanID] = append(childrenByTurn[ma.turnSpanID], turnChild{
+			seq:       ma.seq,
+			assistant: ma,
+		})
+	}
+	for i, pc := range compactions {
+		pc.compIdx = i
+		if turnSpanExists[pc.turnSpanID] {
+			childrenByTurn[pc.turnSpanID] = append(childrenByTurn[pc.turnSpanID], turnChild{
+				seq:        pc.seq,
+				compaction: pc,
+			})
+		} else {
+			pc.turnSpanID = "span-session"
+			sessionEntries = append(sessionEntries, sessionEntry{
+				seq:        pc.seq,
+				compaction: pc,
+			})
+		}
+	}
+
+	sort.SliceStable(sessionEntries, func(i, j int) bool {
+		return sessionEntries[i].seq < sessionEntries[j].seq
+	})
+	for tid := range childrenByTurn {
+		kids := childrenByTurn[tid]
+		sort.SliceStable(kids, func(i, j int) bool {
+			return kids[i].seq < kids[j].seq
+		})
+		childrenByTurn[tid] = kids
 	}
 
 	// Build TraceRounds, model round spans, thinking spans, error spans, tool_call spans,
 	// and chronologically ordered native compaction spans.
-	rounds := make([]ir.TraceRound, 0, len(assistants))
-	compactionMarkers := make([]ir.CompactionMarker, 0, len(compactions))
+	rounds := make([]ir.TraceRound, len(assistants))
+	compactionMarkers := make([]ir.CompactionMarker, len(compactions))
 	totalRounds := len(assistants)
-	nextCompIdx := 0
 
-	emitCompactionSpan := func(pc *parsedCompaction, compNum int) {
+	emitCompactionSpan := func(pc *parsedCompaction) {
+		compNum := pc.compIdx + 1
 		compID := fmt.Sprintf("compact-%d", compNum)
 		compSpanID := fmt.Sprintf("span-compact-%d", compNum)
 		targetRoundIdx := pc.afterRoundCount
@@ -1325,7 +1368,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 			SourceRef:        &refCopy,
 		})
 
-		compactionMarkers = append(compactionMarkers, ir.CompactionMarker{
+		compactionMarkers[pc.compIdx] = ir.CompactionMarker{
 			ID:              compID,
 			RoundIndex:      targetRoundIdx,
 			ClockDomainID:   pc.domainID,
@@ -1334,20 +1377,15 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 			Confidence:      ir.ConfidenceExact,
 			TriggerReason:   pc.trigger,
 			EvidenceSpanIDs: []string{compSpanID},
-		})
+		}
 	}
 
 	toolCounter := 0
 	var totalToolOutputBytes int64
 	sawUnreportedThinking := false
 
-	for idx, ma := range assistants {
-		// Emit any native compactions that occurred before round idx chronologically.
-		for nextCompIdx < len(compactions) && compactions[nextCompIdx].afterRoundCount <= idx {
-			emitCompactionSpan(compactions[nextCompIdx], nextCompIdx+1)
-			nextCompIdx++
-		}
-
+	emitAssistantRound := func(ma *mergedAssistant) {
+		idx := ma.roundIdx
 		roundSpanID := fmt.Sprintf("span-round-%d", idx+1)
 		model := ma.model
 		if model == "" || model == "<synthetic>" {
@@ -1618,19 +1656,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 			})
 		}
 
-		// Context delta relative to previous round in same domain.
-		var ctxDelta *int64
-		if occTokens != nil {
-			for prev := len(rounds) - 1; prev >= 0; prev-- {
-				if rounds[prev].ClockDomainID == ma.domainID && rounds[prev].ContextOccupancyTokens != nil {
-					d := *occTokens - *rounds[prev].ContextOccupancyTokens
-					ctxDelta = &d
-					break
-				}
-			}
-		}
-
-		rounds = append(rounds, ir.TraceRound{
+		rounds[idx] = ir.TraceRound{
 			RoundIndex:               idx,
 			TurnID:                   ma.turnID,
 			ClockDomainID:            ma.domainID,
@@ -1644,16 +1670,70 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 			ContextOccupancyBasis:    occBasis,
 			ContextWindowLimitTokens: ma.contextWindow,
 			CacheHitRate:             cacheHitRate,
-			ContextDeltaTokens:       ctxDelta,
 			PrecedingToolOutputBytes: ma.precedingToolByte,
 			ToolCallSpanIDs:          toolSpanIDs,
-		})
+		}
 	}
 
-	// Emit any trailing compactions that occurred after the final assistant round.
-	for nextCompIdx < len(compactions) {
-		emitCompactionSpan(compactions[nextCompIdx], nextCompIdx+1)
-		nextCompIdx++
+	for _, ent := range sessionEntries {
+		if ent.compaction != nil {
+			emitCompactionSpan(ent.compaction)
+			continue
+		}
+		t := ent.turn
+		sOff := offsetOf(t.domainID, t.startTS)
+		eOff := offsetOf(t.domainID, t.endTS)
+		var dur *int64
+		if sOff != nil && eOff != nil {
+			d := *eOff - *sOff
+			if d >= 0 {
+				dur = &d
+			}
+		}
+		var wall string
+		if !t.startTS.IsZero() {
+			wall = t.startTS.UTC().Format(time.RFC3339Nano)
+		}
+		preview := ""
+		if t.promptText != "" {
+			preview = sourceutil.FormatPreview(t.promptText, opts, redactionCounts)
+		}
+		spans = append(spans, ir.TraceSpan{
+			SpanID:           t.spanID,
+			ParentSpanID:     "span-session",
+			ClockDomainID:    t.domainID,
+			Kind:             ir.SpanTurn,
+			Label:            "Turn " + strings.TrimPrefix(t.turnID, "turn-"),
+			StartOffsetMs:    sOff,
+			EndOffsetMs:      eOff,
+			DurationMs:       dur,
+			WallStartISO:     wall,
+			Outcome:          ir.OutcomeSucceeded,
+			TextPreview:      preview,
+			StartObserved:    true,
+			TerminalObserved: true,
+			SourceRef:        t.sourceRef,
+		})
+
+		for _, ch := range childrenByTurn[t.spanID] {
+			if ch.compaction != nil {
+				emitCompactionSpan(ch.compaction)
+			} else if ch.assistant != nil {
+				emitAssistantRound(ch.assistant)
+			}
+		}
+	}
+
+	// Compute context delta per clock domain across chronologically ordered rounds.
+	prevOccByDomain := make(map[string]int64)
+	for i := range rounds {
+		if rounds[i].ContextOccupancyTokens != nil {
+			if prev, ok := prevOccByDomain[rounds[i].ClockDomainID]; ok {
+				d := *rounds[i].ContextOccupancyTokens - prev
+				rounds[i].ContextDeltaTokens = &d
+			}
+			prevOccByDomain[rounds[i].ClockDomainID] = *rounds[i].ContextOccupancyTokens
+		}
 	}
 
 	if sawUnreportedThinking {
@@ -1711,11 +1791,14 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 	}
 	if last, ok := domainLastTS["root"]; ok && !last.IsZero() {
 		updatedISO = last.UTC().Format(time.RFC3339Nano)
+	} else if startedISO != "" {
+		updatedISO = startedISO
 	} else {
 		updatedISO = info.ModTime().UTC().Format(time.RFC3339Nano)
-		if startedISO == "" {
-			startedISO = updatedISO
-		}
+		startedISO = updatedISO
+	}
+	if startedISO == "" {
+		startedISO = updatedISO
 	}
 
 	integrity := ir.IntegrityConsistent

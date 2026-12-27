@@ -242,6 +242,8 @@ func (a *Adapter) discoverTranscript(
 		}
 	}
 
+	reachedEOF := false
+	lastHeaderTS := ""
 	if f, err := os.Open(path); err == nil {
 		defer f.Close()
 		reader := bufio.NewReaderSize(f, 8*1024)
@@ -260,9 +262,7 @@ func (a *Adapter) discoverTranscript(
 							if startedISO == "" {
 								startedISO = hdr.CreatedAt
 							}
-							if updatedISO == "" {
-								updatedISO = hdr.CreatedAt
-							}
+							lastHeaderTS = hdr.CreatedAt
 						}
 						if hdr.Model != "" {
 							models = appendUniqueString(models, hdr.Model)
@@ -276,6 +276,10 @@ func (a *Adapter) discoverTranscript(
 					}
 				}
 			}
+			if readErr == io.EOF {
+				reachedEOF = true
+				break
+			}
 			if readErr != nil {
 				break
 			}
@@ -286,10 +290,23 @@ func (a *Adapter) discoverTranscript(
 
 	mtime := fi.ModTime().UTC()
 	if updatedISO == "" {
-		updatedISO = mtime.Format(time.RFC3339)
+		if reachedEOF && lastHeaderTS != "" {
+			updatedISO = lastHeaderTS
+		} else if t0, ok0 := parseTimestamp(startedISO); ok0 && mtime.Before(t0) {
+			if lastHeaderTS != "" {
+				updatedISO = lastHeaderTS
+			} else {
+				updatedISO = startedISO
+			}
+		} else {
+			updatedISO = mtime.Format(time.RFC3339)
+		}
 	}
 	if startedISO == "" {
-		startedISO = mtime.Format(time.RFC3339)
+		startedISO = updatedISO
+	}
+	if updatedISO == "" {
+		updatedISO = startedISO
 	}
 	if time.Since(mtime) < 5*time.Minute {
 		isLive = true
@@ -450,15 +467,18 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 		seenGaps        = make(map[string]struct{})
 		integrityIssues []ir.IntegrityIssue
 
-		currentTurnSpanID  string
-		currentTurnNum     int
-		toolCallCount      int
-		spanSeq            int
-		compactionSeq      int
-		pendingTools       []pendingAGTool
-		pendingToolOutByte int64
-		sawTruncated       bool
-		sawUnmeasuredDur   bool
+		currentTurnSpanID   string
+		currentTurnSpanIdx  = -1
+		currentTurnStart    time.Time
+		hasCurrentTurnStart bool
+		currentTurnNum      int
+		toolCallCount       int
+		spanSeq             int
+		compactionSeq       int
+		pendingTools        []pendingAGTool
+		pendingToolOutByte  int64
+		sawTruncated        bool
+		sawUnmeasuredDur    bool
 	)
 
 	nextSpanID := func(prefix string) string {
@@ -517,6 +537,21 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 						recordTime(evTime)
 					}
 
+					extendCurrentTurn := func() {
+						if evTimeOK && currentTurnSpanIdx >= 0 && currentTurnSpanIdx < len(spans) {
+							endOff := offsetMs(evTime, true)
+							if endOff != nil && (spans[currentTurnSpanIdx].EndOffsetMs == nil || *endOff > *spans[currentTurnSpanIdx].EndOffsetMs) {
+								spans[currentTurnSpanIdx].EndOffsetMs = endOff
+							}
+							if hasCurrentTurnStart {
+								d := evTime.Sub(currentTurnStart).Milliseconds()
+								if d > 0 && (spans[currentTurnSpanIdx].DurationMs == nil || d > *spans[currentTurnSpanIdx].DurationMs) {
+									spans[currentTurnSpanIdx].DurationMs = &d
+								}
+							}
+						}
+					}
+
 					switch ev.Type {
 					case "USER_INPUT", "SYSTEM_MESSAGE":
 						currentTurnNum++
@@ -540,10 +575,14 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 							TerminalObserved: true,
 							SourceRef:        ref,
 						})
+						currentTurnSpanIdx = len(spans) - 1
+						currentTurnStart = evTime
+						hasCurrentTurnStart = evTimeOK
 						// Clear any stale unmatched tool queue across user turns.
 						pendingTools = nil
 
 					case "PLANNER_RESPONSE":
+						extendCurrentTurn()
 						// New planner response starts a fresh tool pairing batch.
 						pendingTools = nil
 						if ev.Model != "" {
@@ -710,6 +749,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 						pendingToolOutByte = 0
 
 					case "GENERIC":
+						extendCurrentTurn()
 						outText := ev.Content
 						if outText == "" && ev.Error != "" {
 							outText = ev.Error
@@ -817,6 +857,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 						}
 
 					case "CHECKPOINT":
+						extendCurrentTurn()
 						compactionSeq++
 						cSpanID := nextSpanID("checkpoint")
 						cID := fmt.Sprintf("ag-comp-%d", compactionSeq)
@@ -866,6 +907,7 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 						})
 
 					case "ERROR_MESSAGE":
+						extendCurrentTurn()
 						eOff := offsetMs(evTime, evTimeOK)
 						errText := ev.Error
 						if errText == "" {
@@ -963,11 +1005,15 @@ func (a *Adapter) Parse(summary ir.TraceSessionSummary, opts adapters.ParseOptio
 			}
 		}
 	}
-	if startedISO == "" {
-		startedISO = mtime.Format(time.RFC3339)
-	}
 	if updatedISO == "" {
-		updatedISO = mtime.Format(time.RFC3339)
+		if startedISO != "" {
+			updatedISO = startedISO
+		} else {
+			updatedISO = mtime.Format(time.RFC3339)
+		}
+	}
+	if startedISO == "" {
+		startedISO = updatedISO
 	}
 	var extentMs *int64
 	if wallDur != nil {

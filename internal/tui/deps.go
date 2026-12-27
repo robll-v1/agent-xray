@@ -36,6 +36,12 @@ type Backend interface {
 	WatchSession(ctx context.Context, summary ir.TraceSessionSummary, opts adapters.ParseOptions) (<-chan WatchEvent, error)
 }
 
+// HandoffExporter is an optional Backend extension that copies a secret-redacted
+// Handoff / Bug Triage Markdown brief for the active session to the local clipboard.
+type HandoffExporter interface {
+	CopyHandoff(session *ir.TraceSession, opts adapters.ParseOptions, lang string) (lines int, err error)
+}
+
 // NewProgram creates a configured full-screen Bubble Tea program backed by backend
 // with secret redaction enabled and default Chinese ("zh") UI.
 func NewProgram(backend Backend, initialAgent ir.AgentKind) *tea.Program {

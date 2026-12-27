@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tier 3 Verification Harness — Live PTY Interactive TUI E2E (Default-Chinese UX) + Zero-JS Offline HTML Export Check.
+"""Tier 3 Verification Harness — Live PTY Interactive TUI E2E (2-Level Master-Detail) + CLI top/handoff + Zero-JS Offline HTML Export Check.
 
 Creates an isolated temporary fixture directory (ZERO reads/writes to real user home dirs) containing:
   1. A rich synthetic `#1790`-class Claude Code multi-turn session JSONL exhibiting:
@@ -14,25 +14,32 @@ Creates an isolated temporary fixture directory (ZERO reads/writes to real user 
      45.0% context usage (to prove `缓存 —` unmeasured rendering, NEVER `0%`).
 
 Drives the compiled `bin/agent-xray` inside a real macOS `pty` (`140x40` via `TIOCSWINSZ`)
-through:
-  - Default-Chinese minimalist startup (`● 心电图` / `瀑布图` / `体检` / `对比`, `脱敏`, `cld`/`kir`, `↓`/`×`)
+through the 2-Level Full-Screen Master-Detail workflow:
+  - Startup lands on 100%-width `ViewIndex` (full untruncated titles, macro stats `今日`/`近7天`,
+    clean 4-col `代理` header, zero `◌` spam, `f` Smart/All/Heavy cycle)
+  - `Enter` dives into 100%-width `ViewDetail` (`1 概览`: 3-line Human Story + Top Touched Files +
+    smooth 2×4 Unicode Braille curve `0x2800..0x28FF` with ZERO `▒▒▒` chunky blocks + `s` Y-axis scale)
   - Runtime language toggle (`y` -> English -> `y` -> Chinese)
-  - `1` (ECG) -> `Enter` (Inspector opens) -> `n`/`p` seamless stepping -> `Esc` -> `Esc` layered focus return
-  - `2` (Waterfall — clean `━━` bars, lowercase kind tags, zero `····` dot filler)
-  - `3` (Audit) -> `G` (jump bottom full scroll reaching `大输出排行` & `规则覆盖`) -> `g` -> `Enter` jump
-  - `c` + `j` + `4` (Side-by-Side Diff with 120ms debounce settle)
+  - `Enter` / `i` Inspector + `n`/`p` seamless stepping + `Esc` close Inspector
+  - `2` (140-col Active-Time Waterfall + `z` Turn Zoom/Global/Active + `t` Execution Tree)
+  - `3` (`pprof` Hotspots + `m` Time↔Bytes toggle + `G` scroll to Rule Coverage Matrix + `g` + `Enter` jump)
+  - `Esc` back to `ViewIndex` preserving cursor position
+  - `c` + `j` + `c` -> `4` (Full-width Side-by-Side Diff with dual Braille sparklines + `t` align toggle)
   - `w` (Live Watch + real JSONL turn append)
   - Genuine `kir` selection (`缓存 —`, never `0%`, `token_usage_unreported`, plus Kiro Audit `已跳过`)
   - `q` (clean exit code `0`)
-  - Strict Minimalist Visual Purity Gate: ZERO box-cage corners (`┌┐└┘`), ZERO emojis (`⏳⚠♻⚡✖📋🔍`),
-    and ZERO legacy bracketed agent tags (`[CDX]`/`[AST]`/`[CLD]`/`[KIR]`/`[AGY]`) across EVERY frame!
+  - Strict Visual Purity Gate: ZERO box-cage corners (`┌┐└┘`), ZERO emojis (`⏳⚠♻⚡✖📋🔍`),
+    ZERO legacy bracketed agent tags (`[CDX]`/`[AST]`/`[CLD]`/`[KIR]`/`[AGY]`), ZERO `◌` spam,
+    ZERO `……` double ellipses, and ZERO chunky `▒▒▒` blocks across EVERY frame!
   - Strict CJK display-width gate (`unicodedata.east_asian_width`, W/F=2 cols): EVERY line of EVERY
-    captured PTY frame MUST have display width <= cols (140) and zero unintended border overflow!
+    captured PTY frame MUST have display width <= cols (140) and zero unintended wraps!
 
-Then runs `bin/agent-xray export <fixture> -o <out.html>` and verifies Chinese headings,
-CSP `default-src 'none'`, zero `<script` tags, embedded `<svg` Context ECG, `已脱敏: 25 项`,
-`1.35M` billed input, zero raw fake secrets, and (when Microsoft Edge is installed) captures
-a real headless `--disable-javascript` PNG screenshot of the dark HTML report.
+Also verifies CLI `bin/agent-xray top` (`--metric time`, `--metric bytes`, `--folded`, `--json`),
+CLI `bin/agent-xray handoff` (ZH/EN redacted Markdown, zero raw `sk-proj-FAKE...`), and
+`bin/agent-xray export <fixture> -o <out.html>` (Linear dark zero-JS HTML with Story, Top Touched
+Files, dual `pprof` Time/Bytes Hotspot tables, embedded `<svg>` Context ECG, `已脱敏: 25 项`,
+`1.35M` billed input, `0 <script>`, `0 ZgotmplZ`, and headless Microsoft Edge `--disable-javascript`
+PNG screenshot).
 """
 
 from __future__ import annotations
@@ -1588,12 +1595,26 @@ def _wait_session_load_settled(runner: PTYRunner, max_wait: float = 2.0) -> str:
     return frame
 
 
+def _has_braille(text: str) -> bool:
+    return any(0x2800 <= ord(ch) <= 0x28FF for ch in text)
+
+
+def _count_braille(text: str) -> int:
+    return sum(1 for ch in text if 0x2800 <= ord(ch) <= 0x28FF)
+
+
+def _has_chunky_blocks(text: str) -> bool:
+    return any(ch in text for ch in ("▒", "█", "▓"))
+
+
 def _check_all_frames_minimalist_purity(frames: Dict[str, str]) -> Tuple[str, bool, str]:
-    """Assert ZERO box-cage corners (┌┐└┘), ZERO emojis (⏳⚠♻⚡✖📋🔍), ZERO legacy [TAG]s, and ZERO double-ellipsis (……) across all PTY frames."""
+    """Assert ZERO box-cage corners (┌┐└┘), ZERO emojis (⏳⚠♻⚡✖📋🔍), ZERO legacy [TAG]s, ZERO hollow `◌` spam, ZERO double-ellipsis (……), and ZERO chunky `▒▒▒` blocks across all PTY frames."""
     box_hits: List[str] = []
     emoji_hits: List[str] = []
     legacy_hits: List[str] = []
     double_ellipsis_hits: List[str] = []
+    hollow_dot_hits: List[str] = []
+    chunky_hits: List[str] = []
 
     for tag, frame in frames.items():
         for ch in FORBIDDEN_BOX_CORNERS:
@@ -1607,21 +1628,28 @@ def _check_all_frames_minimalist_purity(frames: Dict[str, str]) -> Tuple[str, bo
                 legacy_hits.append(f"{tag}:{leg}")
         if "……" in frame:
             double_ellipsis_hits.append(f"{tag}:'……'")
+        if "◌" in frame:
+            hollow_dot_hits.append(f"{tag}:'◌'x{frame.count('◌')}")
+        if _has_chunky_blocks(frame):
+            chunky_hits.append(f"{tag}:chunky")
 
     ok = (
         (len(box_hits) == 0)
         and (len(emoji_hits) == 0)
         and (len(legacy_hits) == 0)
         and (len(double_ellipsis_hits) == 0)
+        and (len(hollow_dot_hits) == 0)
+        and (len(chunky_hits) == 0)
     )
     detail = (
         f"frames={len(frames)}, box_corners={len(box_hits)}, "
         f"emojis={len(emoji_hits)}, legacy_tags={len(legacy_hits)}, "
-        f"double_ellipsis={len(double_ellipsis_hits)}"
+        f"double_ellipsis={len(double_ellipsis_hits)}, hollow_dots={len(hollow_dot_hits)}, "
+        f"chunky_blocks={len(chunky_hits)}"
     )
     if not ok:
-        detail += f" | hits={(box_hits + emoji_hits + legacy_hits + double_ellipsis_hits)[:6]}"
-    return ("PTY Minimalist Visual Purity (0 ┌┐└┘, 0 emojis, 0 [TAG]s, 0 ……)", ok, detail)
+        detail += f" | hits={(box_hits + emoji_hits + legacy_hits + double_ellipsis_hits + hollow_dot_hits + chunky_hits)[:6]}"
+    return ("PTY Visual Purity (0 ┌┐└┘, 0 emojis, 0 [TAG]s, 0 ……, 0 ◌, 0 ▒▒▒)", ok, detail)
 
 
 def _check_all_frames_cjk_display_width(
@@ -1698,29 +1726,30 @@ def run_pty_e2e(
     try:
         runner.start()
 
-        # 1. Startup Explorer (Default Chinese Minimalist UX)
+        # 1. Startup lands on 100%-width ViewIndex (2-Level Master-Detail)
         runner.read_until_quiet(max_wait=min(step_timeout, 4.0), quiet_for=0.50, require_data=True)
         startup_frame = _wait_session_load_settled(runner, max_wait=2.0)
-        save_frame("01_startup", startup_frame)
+        save_frame("01_startup_index", startup_frame)
         alive = runner.is_alive()
-        top0 = startup_frame.splitlines()[0] if startup_frame.splitlines() else ""
-        kpi0 = startup_frame.splitlines()[1] if len(startup_frame.splitlines()) > 1 else ""
-        rule2 = startup_frame.splitlines()[2] if len(startup_frame.splitlines()) > 2 else ""
-        zh_tabs_ok = all(tok in top0 for tok in ("agent-xray", "● 心电图", "瀑布图", "体检", "对比", "脱敏", "快照"))
-        zh_body_ok = (
-            ("● 会话" in startup_frame)
-            and ("上下文心电图" in startup_frame)
+        lines0 = startup_frame.splitlines()
+        top0 = lines0[0] if len(lines0) > 0 else ""
+        hdr3 = lines0[3] if len(lines0) > 3 else ""
+        macro_ok = all(tok in top0 for tok in ("agent-xray", "今日", "近7天", "脱敏"))
+        index_hdr_ok = all(tok in hdr3 for tok in ("时间", "代理", "任务标题 / 仓库", "模型", "规模", "状态")) and ("代…" not in hdr3)
+        full_titles_ok = (
+            ("Investigate #1790 compaction thrashing in pkg/engine/worker.go" in startup_frame)
+            and ("Cleanly fix worker.go retry cap and run unit tests" in startup_frame)
+            and ("Kiro unmeasured zero-token epistemic test" in startup_frame)
             and ("cld" in startup_frame)
             and ("kir" in startup_frame)
         )
-        zh_kpi_ok = all(tok in kpi0 for tok in ("耗时", "输入", "输出", "缓存", "峰值", "压缩"))
-        ecg_pins_ok = ("↓" in startup_frame) and ("×" in startup_frame) and ("┬" in rule2)
+        no_hollow_spam = "◌" not in startup_frame
         record(
-            "PTY Startup Explorer (140x40 Minimalist Chinese UX)",
-            alive and zh_tabs_ok and zh_body_ok and zh_kpi_ok and ecg_pins_ok and not _has_go_panic(startup_frame),
+            "PTY Startup ViewIndex (140x40 Full-Width Table, Macro Stats, Full Titles)",
+            alive and macro_ok and index_hdr_ok and full_titles_ok and no_hollow_spam and not _has_go_panic(startup_frame),
             (
-                f"alive={alive}, zh_tabs={zh_tabs_ok}, zh_body={zh_body_ok}, "
-                f"zh_kpi={zh_kpi_ok}, ecg_pins_hairline={ecg_pins_ok}, dir_args={dir_args or ['HOME-isolated']}"
+                f"alive={alive}, macro={macro_ok}, headers={index_hdr_ok}, "
+                f"full_titles={full_titles_ok}, no_hollow={no_hollow_spam}, dir_args={dir_args or ['HOME-isolated']}"
             ),
         )
         if not alive:
@@ -1728,22 +1757,73 @@ def run_pty_e2e(
             record("PTY Process Premature Exit", False, f"exited early with rc={rc}")
             return checks, frames
 
-        # 1b. Runtime Language Toggle (`y` -> English -> `y` -> Chinese)
+        # 1b. Cycle ViewIndex Smart/All/Heavy noise filter (`f`: Smart -> All -> Heavy -> Smart)
+        _, f_all_frame = runner.send(b"f", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("01b_filter_all", f_all_frame)
+        f_all_ok = "会话筛选: 全部 (3/3)" in f_all_frame
+        _, f_heavy_frame = runner.send(b"f", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("01c_filter_heavy", f_heavy_frame)
+        f_heavy_ok = "会话筛选: 长/重" in f_heavy_frame
+        _, f_smart_frame = runner.send(b"f", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("01d_filter_smart", f_smart_frame)
+        f_smart_ok = "会话筛选: 精选 (3/3)" in f_smart_frame
+        record(
+            "PTY Key `f` on ViewIndex (精选 -> 全部 -> 长/重 -> 精选)",
+            runner.is_alive() and f_all_ok and f_heavy_ok and f_smart_ok and not _has_go_panic(f_smart_frame),
+            f"all={f_all_ok}, heavy={f_heavy_ok}, restored_smart={f_smart_ok}",
+        )
+
+        # 2. `Enter` dives into 100%-width ViewDetail (`1 概览`: 3-line Story + Top Files + Unicode Braille ECG)
+        _, detail_frame = runner.send(b"\r", wait_max=step_timeout, quiet_for=0.45)
+        detail_frame = _wait_session_load_settled(runner, max_wait=2.5)
+        save_frame("02_detail_overview", detail_frame)
+        d_lines = detail_frame.splitlines()
+        d_top0 = d_lines[0] if len(d_lines) > 0 else ""
+        d_kpi1 = d_lines[1] if len(d_lines) > 1 else ""
+        detail_tabs_ok = all(tok in d_top0 for tok in ("← 会话", "● 1 概览", "2 时间轴", "3 热点", "4 对比", "脱敏", "快照"))
+        detail_kpi_ok = all(tok in d_kpi1 for tok in ("耗时", "输入", "输出", "缓存", "峰值", "压缩"))
+        story_ok = (
+            ("Investigate #1790 compaction thrashing" in detail_frame)
+            and ("(compaction_thrashing)" in detail_frame)
+            and ("活跃" in detail_frame)
+            and ("改:" in detail_frame)
+            and ("worker.go" in detail_frame)
+            and ("读:" in detail_frame)
+            and ("state.go" in detail_frame)
+        )
+        braille_cnt = _count_braille(detail_frame)
+        no_chunky = not _has_chunky_blocks(detail_frame)
+        ecg_pins_ok = ("↓" in detail_frame) and ("×" in detail_frame) and ("▴" in detail_frame)
+        record(
+            "PTY `Enter` -> ViewDetail `1 概览` (Story + Top Files + Braille ECG, 0 ▒▒▒)",
+            runner.is_alive()
+            and detail_tabs_ok
+            and detail_kpi_ok
+            and story_ok
+            and (braille_cnt >= 20)
+            and no_chunky
+            and ecg_pins_ok
+            and not _has_go_panic(detail_frame),
+            (
+                f"tabs={detail_tabs_ok}, kpi={detail_kpi_ok}, story_and_files={story_ok}, "
+                f"braille_chars={braille_cnt}, no_chunky={no_chunky}, pins={ecg_pins_ok}"
+            ),
+        )
+
+        # 2b. Runtime Language Toggle (`y` -> English -> `y` -> Chinese) inside ViewDetail
         _, en_frame = runner.send(b"y", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("01b_lang_en", en_frame)
+        save_frame("02b_lang_en", en_frame)
         en_top = en_frame.splitlines()[0] if en_frame.splitlines() else ""
         en_ok = (
-            all(tok in en_top for tok in ("● ECG", "Waterfall", "Audit", "Diff", "redact", "snap"))
-            and ("Sessions" in en_frame)
-            and ("Context ECG" in en_frame)
+            all(tok in en_top for tok in ("← Sessions", "● 1 Overview", "2 Timeline", "3 Hotspots", "4 Diff", "redact", "snap"))
+            and ("Overview · Context ECG" in en_frame)
         )
         _, zh_back_frame = runner.send(b"y", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("01c_lang_zh", zh_back_frame)
+        save_frame("02c_lang_zh", zh_back_frame)
         zh_top = zh_back_frame.splitlines()[0] if zh_back_frame.splitlines() else ""
         zh_back_ok = (
-            all(tok in zh_top for tok in ("● 心电图", "瀑布图", "体检", "对比", "脱敏", "快照"))
-            and ("会话" in zh_back_frame)
-            and ("上下文心电图" in zh_back_frame)
+            all(tok in zh_top for tok in ("← 会话", "● 1 概览", "2 时间轴", "3 热点", "4 对比", "脱敏", "快照"))
+            and ("概览 · 上下文心电图" in zh_back_frame)
         )
         record(
             "PTY Key `y` Runtime Language Toggle (ZH -> EN -> ZH)",
@@ -1751,37 +1831,38 @@ def run_pty_e2e(
             f"switched_to_en={en_ok}, restored_to_zh={zh_back_ok}",
         )
 
-        # 2. Tab 1 (ECG) -> Enter (Inspector) -> n/p seamless stepping -> Esc -> Esc focus return
-        _, ecg_frame = runner.send(b"1", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("02_ecg", ecg_frame)
-        ecg_focused = "● 上下文心电图" in ecg_frame
-        ecg_glyphs = ("↓" in ecg_frame) and ("×" in ecg_frame) and ("▴" in ecg_frame)
+        # 2c. Toggle ECG Y-axis scale (`s`: Adaptive -> Window -> Adaptive)
+        _, ecg_win_frame = runner.send(b"s", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("02d_ecg_scale_window", ecg_win_frame)
+        ecg_scale_win_ok = "心电图 Y 轴: 窗口上限" in ecg_win_frame
+        _, ecg_adapt_frame = runner.send(b"s", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("02e_ecg_scale_adaptive", ecg_adapt_frame)
+        ecg_scale_adapt_ok = "心电图 Y 轴: 自适应" in ecg_adapt_frame
         record(
-            "PTY Key `1` (Context ECG focused + ↓/× pins)",
-            runner.is_alive() and ecg_focused and ecg_glyphs and not _has_go_panic(ecg_frame),
-            f"alive={runner.is_alive()}, focused_title={ecg_focused}, glyphs={ecg_glyphs}",
+            "PTY Key `s` (Braille ECG Y-Axis Adaptive <-> Window Scale Toggle)",
+            runner.is_alive() and ecg_scale_win_ok and ecg_scale_adapt_ok and not _has_go_panic(ecg_adapt_frame),
+            f"window_scale={ecg_scale_win_ok}, restored_adaptive={ecg_scale_adapt_ok}",
         )
 
-        # Open Inspector from ECG via Enter
+        # 2d. `Enter` / `i` Inspector + `n`/`p` seamless stepping + `Esc` close Inspector
         _, insp_frame = runner.send(b"\r", wait_max=step_timeout, quiet_for=0.40)
-        save_frame("04_inspector", insp_frame)
+        save_frame("03_inspector", insp_frame)
         insp_open = _looks_like_inspector(insp_frame) and ("● 详情" in insp_frame)
         id_initial = _extract_inspector_identity(insp_frame)
         secret_leaked_insp = (FAKE_SECRET in insp_frame) or (FAKE_SECRET_PREFIX in insp_frame)
         record(
-            "PTY Key `1` + `Enter` (Inspector Opens — REDACTED)",
+            "PTY `Enter` in Overview (Inspector Opens — REDACTED)",
             runner.is_alive() and insp_open and (not secret_leaked_insp) and not _has_go_panic(insp_frame),
             f"inspector_open={insp_open}, target={id_initial!r}, raw_secret_leaked={secret_leaked_insp}",
         )
 
-        # Seamless `n` / `p` stepping while Inspector stays open
         _, insp_next = runner.send(b"n", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("04b_inspector_next", insp_next)
+        save_frame("03b_inspector_next", insp_next)
         id_next = _extract_inspector_identity(insp_next)
         next_ok = ("● 详情" in insp_next) and (id_next != "") and (id_next != id_initial)
 
         _, insp_prev = runner.send(b"p", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("04c_inspector_prev", insp_prev)
+        save_frame("03c_inspector_prev", insp_prev)
         id_prev = _extract_inspector_identity(insp_prev)
         prev_ok = ("● 详情" in insp_prev) and (id_prev == id_initial)
         record(
@@ -1790,86 +1871,153 @@ def run_pty_e2e(
             f"initial={id_initial!r}, after_n={id_next!r}, after_p={id_prev!r}",
         )
 
-        # Layered `Esc` -> closes Inspector (returns to Main) -> `Esc` returns cleanly to Explorer
-        _, esc1_frame = runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("05_esc_main", esc1_frame)
-        esc1_ok = ("● 详情" not in esc1_frame) and ("● 上下文心电图" in esc1_frame)
-
-        _, esc2_frame = runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("06_esc_explorer", esc2_frame)
-        esc2_ok = ("● 详情" not in esc2_frame) and ("● 会话" in esc2_frame)
+        # `Esc` closes Inspector cleanly while remaining in ViewDetail (`1 概览`); `i` toggles Inspector too.
+        _, esc_insp = runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.35)
+        save_frame("03d_esc_close_inspector", esc_insp)
+        esc_closed_ok = ("● 详情" not in esc_insp) and ("● 1 概览" in esc_insp)
+        _, i_open = runner.send(b"i", wait_max=step_timeout, quiet_for=0.30)
+        i_opened_ok = "● 详情" in i_open
+        _, i_close = runner.send(b"i", wait_max=step_timeout, quiet_for=0.30)
+        i_closed_ok = "● 详情" not in i_close
         record(
-            "PTY Keys `Esc` -> `Esc` (Close Inspector -> Return Explorer Focus)",
-            runner.is_alive() and esc1_ok and esc2_ok and not _has_go_panic(esc2_frame),
-            f"esc1_main_focused={esc1_ok}, esc2_explorer_focused={esc2_ok}",
+            "PTY `Esc` Close Inspector + `i` Toggle Inspector",
+            runner.is_alive() and esc_closed_ok and i_opened_ok and i_closed_ok,
+            f"esc_closed={esc_closed_ok}, i_opened={i_opened_ok}, i_closed={i_closed_ok}",
         )
 
-        # 3. Tab 2 — Waterfall (floating ━━ bars, zero dot-matrix ···· filler, lowercase kind tags)
+        # 3. Tab 2 — 140-col Active-Time Waterfall (`2`) + `z` Turn Zoom + `t` Execution Tree
         _, wf_frame = runner.send(b"2", wait_max=step_timeout, quiet_for=0.35)
-        save_frame("02b_waterfall", wf_frame)
+        save_frame("04_timeline_active", wf_frame)
         wf_no_dots = "····" not in wf_frame
         wf_bars = "━━" in wf_frame
         wf_lowercase_tags = bool(re.search(r"\b(llm|sh|rd|wr)\b", wf_frame)) and ("[RND]" not in wf_frame) and ("[SH ]" not in wf_frame)
-        wf_ok = ("● 瀑布图" in wf_frame) and wf_no_dots and wf_bars and wf_lowercase_tags
+        wf_full_cmd = ("state.go" in wf_frame) or ("config.go" in wf_frame) or ("debug_dump.log" in wf_frame)
+        wf_ok = ("● 2 时间轴" in wf_frame) and ("● 时间轴" in wf_frame) and wf_no_dots and wf_bars and wf_lowercase_tags and wf_full_cmd
         record(
-            "PTY Key `2` (Minimalist Waterfall: ━━ bars, 0 dots, lowercase tags)",
+            "PTY Key `2` (140-Col Active-Time Timeline: ━━ bars, 0 dots, readable targets)",
             runner.is_alive() and wf_ok and not _has_go_panic(wf_frame),
-            f"title={'● 瀑布图' in wf_frame}, bars={wf_bars}, no_dots={wf_no_dots}, lowercase_tags={wf_lowercase_tags}",
+            f"title={'● 时间轴' in wf_frame}, bars={wf_bars}, no_dots={wf_no_dots}, tags={wf_lowercase_tags}, targets={wf_full_cmd}",
         )
 
-        # 4. Tab 3 — Audit (`(compaction_thrashing)`) + `G` full scroll (`大输出排行` & `规则覆盖`)
-        _, audit_frame = runner.send(b"3", wait_max=step_timeout, quiet_for=0.40)
-        save_frame("03_audit", audit_frame)
-        exact_thrash = "(compaction_thrashing)" in audit_frame
-        audit_zh_ok = ("● 体检" in audit_frame) and ("诊断发现" in audit_frame)
+        # `z`: Active -> Turn Zoom -> Global -> Active
+        _, wf_turn_frame = runner.send(b"z", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("04b_timeline_turn_zoom", wf_turn_frame)
+        wf_turn_ok = "时间轴比例: 当前Turn" in wf_turn_frame
+        _, wf_global_frame = runner.send(b"z", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("04c_timeline_global", wf_global_frame)
+        wf_global_ok = "时间轴比例: 全局时间" in wf_global_frame
+        _, wf_active_frame = runner.send(b"z", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("04d_timeline_active_restored", wf_active_frame)
+        wf_active_ok = "时间轴比例: 活跃时间" in wf_active_frame
         record(
-            "PTY Key `3` (Audit — (compaction_thrashing) visible)",
-            runner.is_alive() and exact_thrash and audit_zh_ok,
-            f"exact_rule_id={exact_thrash}, audit_zh_headers={audit_zh_ok}",
+            "PTY Key `z` (Timeline Active -> Turn Zoom -> Global -> Active)",
+            runner.is_alive() and wf_turn_ok and wf_global_ok and wf_active_ok and not _has_go_panic(wf_active_frame),
+            f"turn={wf_turn_ok}, global={wf_global_ok}, restored_active={wf_active_ok}",
+        )
+
+        # `t`: Timeline <-> Execution Tree
+        _, wf_tree_frame = runner.send(b"t", wait_max=step_timeout, quiet_for=0.30)
+        save_frame("04e_timeline_tree", wf_tree_frame)
+        wf_tree_ok = ("● 执行树" in wf_tree_frame) or ("执行树" in wf_tree_frame)
+        _, wf_back_frame = runner.send(b"t", wait_max=step_timeout, quiet_for=0.30)
+        wf_back_ok = "● 时间轴" in wf_back_frame
+        record(
+            "PTY Key `t` (Timeline <-> Execution Tree Toggle)",
+            runner.is_alive() and wf_tree_ok and wf_back_ok and not _has_go_panic(wf_tree_frame),
+            f"tree_mode={wf_tree_ok}, restored_timeline={wf_back_ok}",
+        )
+
+        # 4. Tab 3 — `pprof` Hotspots + `m` Time<->Bytes toggle + `G` scroll to Rule Coverage Matrix + `Enter` jump
+        _, hot_time_frame = runner.send(b"3", wait_max=step_timeout, quiet_for=0.40)
+        save_frame("05_hotspots_time", hot_time_frame)
+        hot_time_ok = (
+            ("● 3 热点" in hot_time_frame)
+            and ("热点排行" in hot_time_frame)
+            and ("按耗时 (Time)" in hot_time_frame)
+            and ("独占(flat)" in hot_time_frame)
+            and ("含子(cum)" in hot_time_frame)
+            and ("claude-sonnet-4-5" in hot_time_frame)
+            and ("(compaction_thrashing)" in hot_time_frame)
+        )
+        record(
+            "PTY Key `3` (`pprof` Hotspots Time + Findings visible)",
+            runner.is_alive() and hot_time_ok and not _has_go_panic(hot_time_frame),
+            f"hotspots_time_and_findings={hot_time_ok}",
+        )
+
+        _, hot_bytes_frame = runner.send(b"m", wait_max=step_timeout, quiet_for=0.35)
+        save_frame("05b_hotspots_bytes", hot_bytes_frame)
+        hot_bytes_ok = (
+            ("按输出体积 (Bytes)" in hot_bytes_frame)
+            and ("热点排序: 按输出体积 (Bytes)" in hot_bytes_frame)
+            and ("KiB" in hot_bytes_frame)
+        )
+        _, hot_time_back = runner.send(b"m", wait_max=step_timeout, quiet_for=0.35)
+        hot_back_ok = "按耗时 (Time)" in hot_time_back
+        record(
+            "PTY Key `m` in Tab 3 (`pprof` Hotspots Time <-> Bytes Toggle)",
+            runner.is_alive() and hot_bytes_ok and hot_back_ok and not _has_go_panic(hot_bytes_frame),
+            f"bytes_mode={hot_bytes_ok}, restored_time={hot_back_ok}",
         )
 
         _, audit_bottom = runner.send(b"G", wait_max=step_timeout, quiet_for=0.40)
-        save_frame("03b_audit_bottom", audit_bottom)
-        has_matrix = "规则覆盖" in audit_bottom
-        has_assassins = ("大输出排行" in audit_bottom) or ("retry_storm" in audit_bottom)
+        save_frame("05c_hotspots_bottom_rules", audit_bottom)
+        has_matrix = ("规则覆盖" in audit_bottom) and ("retry_storm" in audit_bottom)
         record(
-            "PTY Key `G` in Audit (Full Scroll -> Top Outputs & Rule Coverage)",
-            runner.is_alive() and has_matrix and has_assassins and not _has_go_panic(audit_bottom),
-            f"rule_coverage={has_matrix}, outputs_or_rules={has_assassins}",
+            "PTY Key `G` in Tab 3 (Full Scroll -> Rule Coverage Matrix)",
+            runner.is_alive() and has_matrix and not _has_go_panic(audit_bottom),
+            f"rule_coverage_matrix={has_matrix}",
         )
 
-        # Return to top (`g`) and verify Audit `Enter` jumps straight to Waterfall + Inspector (redacted)
+        # `g` + `Enter` jumps straight from Hotspot/Finding to Timeline + Inspector (REDACTED)
         runner.send(b"g", wait_max=step_timeout, quiet_for=0.30)
-        _, audit_jump_frame = runner.send(b"\r", wait_max=step_timeout, quiet_for=0.40)
-        save_frame("03c_audit_enter_jump", audit_jump_frame)
-        jump_ok = ("● 详情" in audit_jump_frame) and ("瀑布图" in audit_jump_frame)
-        jump_secret_leaked = (FAKE_SECRET in audit_jump_frame) or (FAKE_SECRET_PREFIX in audit_jump_frame)
+        _, hot_jump_frame = runner.send(b"\r", wait_max=step_timeout, quiet_for=0.40)
+        save_frame("05d_hotspots_enter_jump", hot_jump_frame)
+        jump_ok = ("● 详情" in hot_jump_frame) and ("时间轴" in hot_jump_frame)
+        jump_secret_leaked = (FAKE_SECRET in hot_jump_frame) or (FAKE_SECRET_PREFIX in hot_jump_frame)
         record(
-            "PTY Audit `Enter` (Jump to Waterfall + Inspector, REDACTED)",
+            "PTY Tab 3 `Enter` (Jump to Timeline + Inspector, REDACTED)",
             runner.is_alive() and jump_ok and (not jump_secret_leaked),
-            f"waterfall_and_inspector={jump_ok}, raw_secret_leaked={jump_secret_leaked}",
+            f"timeline_and_inspector={jump_ok}, raw_secret_leaked={jump_secret_leaked}",
         )
-        # Close Inspector cleanly before Diff check.
+        # `Esc` closes Inspector -> second `Esc` returns cleanly to ViewIndex!
         runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.30)
+        _, back_index_0 = runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.35)
+        save_frame("06_esc_back_index", back_index_0)
+        back_idx_ok = ("● 会话" in back_index_0) and ("任务标题 / 仓库" in back_index_0)
 
-        # 5. `c` + `j` + `4` -> Side-by-Side Diff View (accounts for 120ms Explorer debounce)
-        runner.send(b"c", wait_max=step_timeout, quiet_for=0.30)
-        runner.send(b"j", wait_max=step_timeout, quiet_for=0.50)
+        # Verify `Esc` back to ViewIndex preserves cursor on row #2 (Clean session)!
+        _, moved_row2 = runner.send(b"j", wait_max=step_timeout, quiet_for=0.25)
+        row2_highlighted = bool(re.search(r"▸[^\n]*Cleanly fix worker\.go", moved_row2))
+        runner.send(b"\r", wait_max=step_timeout, quiet_for=0.40)
         _wait_session_load_settled(runner, max_wait=2.0)
-        _, diff_frame = runner.send(b"4", wait_max=step_timeout, quiet_for=0.45)
-        used_tab_focus = False
-        if not _looks_like_diff_active(diff_frame):
-            runner.send(b"\t", wait_max=step_timeout, quiet_for=0.25)
-            runner.send(b"j", wait_max=step_timeout, quiet_for=0.50)
-            _wait_session_load_settled(runner, max_wait=2.0)
-            _, diff_frame = runner.send(b"4", wait_max=step_timeout, quiet_for=0.45)
-            used_tab_focus = True
-        save_frame("07_diff", diff_frame)
-        diff_ok = runner.is_alive() and _looks_like_diff_active(diff_frame) and ("● 对比" in diff_frame)
+        _, back_index_row2 = runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.35)
+        save_frame("06b_esc_preserves_cursor", back_index_row2)
+        cursor_preserved = bool(re.search(r"▸[^\n]*Cleanly fix worker\.go", back_index_row2))
         record(
-            "PTY Keys `c` + `j` + `4` (Side-by-Side Diff)",
-            diff_ok and not _has_go_panic(diff_frame) and not _has_nan_or_inf(diff_frame),
-            f"diff_rendered={diff_ok}, explorer_tab_adjusted={used_tab_focus}",
+            "PTY `Esc` Return to ViewIndex (Preserves Cursor Position)",
+            runner.is_alive() and back_idx_ok and row2_highlighted and cursor_preserved and not _has_go_panic(back_index_row2),
+            f"returned_index={back_idx_ok}, selected_row2={row2_highlighted}, preserved_after_esc={cursor_preserved}",
+        )
+
+        # 5. Full-width Tab 4 Diff with Braille Sparklines (`k` to #1790 -> `c` pin [A] -> `j` to Clean -> `c` compare!)
+        runner.send(b"k", wait_max=step_timeout, quiet_for=0.25)
+        runner.send(b"c", wait_max=step_timeout, quiet_for=0.35)
+        runner.send(b"j", wait_max=step_timeout, quiet_for=0.25)
+        _, diff_frame = runner.send(b"c", wait_max=step_timeout, quiet_for=0.50)
+        diff_frame = _wait_session_load_settled(runner, max_wait=2.5)
+        save_frame("07_diff_braille", diff_frame)
+        # Scroll slightly down if needed to verify Braille sparklines in Diff view
+        diff_braille_ok = _has_braille(diff_frame)
+        if not diff_braille_ok:
+            _, diff_scrolled = runner.send(b" ", wait_max=step_timeout, quiet_for=0.35)
+            save_frame("07b_diff_braille_scrolled", diff_scrolled)
+            diff_braille_ok = _has_braille(diff_scrolled) and ("心电图对比" in diff_scrolled)
+        diff_ok = runner.is_alive() and _looks_like_diff_active(diff_frame) and ("● 4 对比" in diff_frame)
+        record(
+            "PTY Keys `c` + `j` + `c` -> `4 对比` (Full-Width Diff + Braille Sparklines)",
+            diff_ok and diff_braille_ok and not _has_go_panic(diff_frame) and not _has_nan_or_inf(diff_frame),
+            f"diff_rendered={diff_ok}, braille_sparklines={diff_braille_ok}",
         )
 
         # 6. `w` (Live Watch: append a valid new JSONL turn while running, verify alive & updates)
@@ -1878,9 +2026,6 @@ def run_pty_e2e(
         save_frame("08a_live_watch_before", pre_watch_frame)
         bytes_before = len(runner.raw_stream)
 
-        # Append a valid new JSONL turn to the watched session (Session #2 clean after `c+j+4`);
-        # if the TUI is watching Session #1 instead and no live delta arrives within 1.6s,
-        # also append a valid turn to Session #1 so Live Watch tailing is guaranteed exercised.
         watch_target_path, watch_target_id = fixtures.session_clean_jsonl, SESSION_CLEAN_ID
         append_live_watch_turn(watch_target_path, watch_target_id)
         live_delta = runner.read_until_quiet(max_wait=1.6, quiet_for=0.40, require_data=True)
@@ -1909,63 +2054,42 @@ def run_pty_e2e(
             ),
         )
 
-        # 7. Genuine `kir` selection in TUI:
-        #    - Explorer shows `▸ kir` (lowercase minimalist tag),
+        # 7. Genuine `kir` selection via ViewIndex -> ViewDetail:
         #    - Single-line KPI strip (line 1) shows `缓存 —` (NEVER `0%`!),
-        #    - ECG Coverage Gap quiet footnote shows `token_usage_unreported`!
+        #    - Overview shows Braille curve + `token_usage_unreported` footnote,
+        #    - Tab 3 `G` bottom scroll shows `规则覆盖` + `已跳过` + `cache_lanes_unreported`!
         runner.send(b"w", wait_max=step_timeout, quiet_for=0.25)
-        _, kiro_frame = runner.send(b"1", wait_max=step_timeout, quiet_for=0.30)
+        _, idx_for_kiro = runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.35)
 
-        def _extract_top_and_kpi(frame: str) -> Tuple[str, str]:
-            lines = frame.splitlines()
-            t0 = lines[0] if len(lines) > 0 else ""
-            k1 = lines[1] if len(lines) > 1 else ""
-            return t0, k1
-
-        def _is_kiro_loaded(frame: str) -> bool:
-            _, k1 = _extract_top_and_kpi(frame)
-            loading = ("正在解析" in k1) or ("Loading" in k1)
-            return bool(re.search(r"▸\s+kir\b", frame)) and (not loading)
-
-        kiro_selected = _is_kiro_loaded(kiro_frame)
-        # First cycle global Agent filter `a` (All -> cdx -> ast -> agy -> kir).
-        for _ in range(6):
-            if kiro_selected:
+        kiro_row_selected = bool(re.search(r"▸[^\n]*\bkir\b", idx_for_kiro))
+        for _ in range(4):
+            if kiro_row_selected:
                 break
-            _, kiro_frame = runner.send(b"a", wait_max=step_timeout, quiet_for=0.45)
-            kiro_frame = _wait_session_load_settled(runner, max_wait=2.0)
-            kiro_selected = _is_kiro_loaded(kiro_frame)
+            _, idx_for_kiro = runner.send(b"j", wait_max=step_timeout, quiet_for=0.25)
+            kiro_row_selected = bool(re.search(r"▸[^\n]*\bkir\b", idx_for_kiro))
 
-        # Fallback: focus Explorer (`Esc`/`Tab`) and step down (`j`) if `a` filter did not land on kir.
-        if not kiro_selected:
-            runner.send(b"\x1b", wait_max=step_timeout, quiet_for=0.25)
-            for _ in range(4):
-                _, kiro_frame = runner.send(b"j", wait_max=step_timeout, quiet_for=0.50)
-                kiro_frame = _wait_session_load_settled(runner, max_wait=2.0)
-                kiro_selected = _is_kiro_loaded(kiro_frame)
-                if kiro_selected:
-                    break
-
-        if kiro_selected:
+        _, kiro_frame = runner.send(b"\r", wait_max=step_timeout, quiet_for=0.45)
+        kiro_frame = _wait_session_load_settled(runner, max_wait=2.5)
+        if "● 1 概览" not in kiro_frame:
             _, kiro_frame = runner.send(b"1", wait_max=step_timeout, quiet_for=0.35)
 
-        save_frame("09_kiro", kiro_frame)
-        _, kpi_line = _extract_top_and_kpi(kiro_frame)
-        kiro_selected = _is_kiro_loaded(kiro_frame)
+        save_frame("09_kiro_overview", kiro_frame)
+        kpi_line = kiro_frame.splitlines()[1] if len(kiro_frame.splitlines()) > 1 else ""
         cache_unmeasured = bool(re.search(r"缓存\s+—", kpi_line))
         fake_zero_cache = bool(re.search(r"(?:缓存(?:命中)?|Cache(?:\s+Hit)?)[:\s]+0(?:\.0)?%", kpi_line, re.I))
         has_gap_banner = "token_usage_unreported" in kiro_frame
+        kiro_braille_ok = _has_braille(kiro_frame) and (not _has_chunky_blocks(kiro_frame))
         record(
-            "PTY Kiro Format A (`kir`, `缓存 —`, `token_usage_unreported`)",
-            runner.is_alive() and kiro_selected and cache_unmeasured and (not fake_zero_cache) and has_gap_banner,
+            "PTY Kiro Format A (`kir`, `缓存 —`, Braille est., `token_usage_unreported`)",
+            runner.is_alive() and kiro_row_selected and cache_unmeasured and (not fake_zero_cache) and has_gap_banner and kiro_braille_ok,
             (
-                f"kiro_selected={kiro_selected}, cache_unmeasured={cache_unmeasured}, "
-                f"fake_zero_cache_pct={fake_zero_cache}, gap_footnote={has_gap_banner} "
-                f"| kpi={kpi_line.strip()[:80]!r}"
+                f"kiro_selected={kiro_row_selected}, cache_unmeasured={cache_unmeasured}, "
+                f"fake_zero_cache_pct={fake_zero_cache}, gap_footnote={has_gap_banner}, "
+                f"braille_est={kiro_braille_ok} | kpi={kpi_line.strip()[:80]!r}"
             ),
         )
 
-        # Also check Kiro Audit `G` bottom scroll shows `规则覆盖` + `已跳过` + `cache_lanes_unreported`
+        # Kiro Tab 3 `G` bottom scroll shows `规则覆盖` + `已跳过` + `cache_lanes_unreported`
         runner.send(b"3", wait_max=step_timeout, quiet_for=0.35)
         _, kiro_audit_bottom = runner.send(b"G", wait_max=step_timeout, quiet_for=0.35)
         save_frame("09b_kiro_audit_bottom", kiro_audit_bottom)
@@ -1975,7 +2099,7 @@ def run_pty_e2e(
             and ("cache_lanes_unreported" in kiro_audit_bottom)
         )
         record(
-            "PTY Kiro Audit `G` (Rule Coverage `已跳过` + `cache_lanes_unreported`)",
+            "PTY Kiro Tab 3 `G` (Rule Coverage `已跳过` + `cache_lanes_unreported`)",
             runner.is_alive() and kiro_skipped_ok and not _has_go_panic(kiro_audit_bottom),
             f"kiro_matrix_skipped_honest={kiro_skipped_ok}",
         )
@@ -1993,7 +2117,7 @@ def run_pty_e2e(
             f"exit_code={rc}",
         )
 
-        # 9. Strict Minimalist Visual Purity Gate (0 box-cage corners ┌┐└┘, 0 emojis, 0 legacy [TAG]s)
+        # 9. Strict Visual Purity Gate across ALL captured PTY frames
         checks.append(_check_all_frames_minimalist_purity(frames))
 
         # 10. Strict CJK Display-Width Gate across EVERY line of EVERY captured PTY frame
@@ -2077,6 +2201,128 @@ def run_kiro_cli_epistemic_check(bin_path: Path, fixtures: FixturePaths) -> Tupl
     )
 
 
+def run_cli_top_and_handoff_checks(bin_path: Path, fixtures: FixturePaths) -> List[Tuple[str, bool, str]]:
+    """Verify CLI `top` (--metric time, --metric bytes, --folded) and `handoff` (default redacted, 0 raw secrets)."""
+    checks: List[Tuple[str, bool, str]] = []
+    env = os.environ.copy()
+    env["HOME"] = str(fixtures.tmp_home)
+    target = str(fixtures.session_1790_jsonl)
+
+    # 1. `top --metric time`
+    p_time = subprocess.run(
+        [str(bin_path), "top", target, "--metric", "time"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    time_out = p_time.stdout
+    time_ok = (
+        p_time.returncode == 0
+        and ("耗时热点" in time_out)
+        and ("llm:claude-sonnet-4-5" in time_out)
+        and ("wr:engine/worker.go" in time_out)
+        and ("sh:go test" in time_out)
+        and (FAKE_SECRET not in time_out)
+        and (FAKE_SECRET_PREFIX not in time_out)
+        and (not _has_nan_or_inf(time_out))
+    )
+    checks.append(
+        (
+            "CLI `top --metric time` (#1790 fixture, pprof table, 0 secret)",
+            time_ok,
+            f"rc={p_time.returncode}, lines={len(time_out.splitlines())}, leaked={FAKE_SECRET_PREFIX in time_out}",
+        )
+    )
+
+    # 2. `top --metric bytes`
+    p_bytes = subprocess.run(
+        [str(bin_path), "top", target, "--metric", "bytes"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    bytes_out = p_bytes.stdout
+    bytes_ok = (
+        p_bytes.returncode == 0
+        and ("输出体积热点" in bytes_out)
+        and ("sh:cat" in bytes_out)
+        and ("rd:engine/state.go" in bytes_out)
+        and ("KiB" in bytes_out)
+        and (FAKE_SECRET not in bytes_out)
+        and (FAKE_SECRET_PREFIX not in bytes_out)
+        and (not _has_nan_or_inf(bytes_out))
+    )
+    checks.append(
+        (
+            "CLI `top --metric bytes` (#1790 fixture, output bloat, 0 secret)",
+            bytes_ok,
+            f"rc={p_bytes.returncode}, lines={len(bytes_out.splitlines())}, leaked={FAKE_SECRET_PREFIX in bytes_out}",
+        )
+    )
+
+    # 3. `top --folded` (Brendan Gregg folded stacks)
+    p_fold = subprocess.run(
+        [str(bin_path), "top", target, "--folded"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    fold_lines = [ln for ln in p_fold.stdout.splitlines() if ln.strip()]
+    fold_valid = len(fold_lines) >= 4 and all(
+        re.match(r"^[^;\s]+(;[^;\s][^;]*)* \d+$", ln) for ln in fold_lines
+    )
+    fold_ok = (
+        p_fold.returncode == 0
+        and fold_valid
+        and ("llm:claude-sonnet-4-5" in p_fold.stdout)
+        and (FAKE_SECRET not in p_fold.stdout)
+        and (FAKE_SECRET_PREFIX not in p_fold.stdout)
+    )
+    checks.append(
+        (
+            "CLI `top --folded` (Brendan Gregg folded stacks, 0 secret)",
+            fold_ok,
+            f"rc={p_fold.returncode}, stacks={len(fold_lines)}, valid_syntax={fold_valid}",
+        )
+    )
+
+    # 4. `handoff` (default redacted Markdown brief, zero raw fake secrets)
+    p_hand = subprocess.run(
+        [str(bin_path), "handoff", target],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    hand_out = p_hand.stdout
+    hand_leaked = (FAKE_SECRET in hand_out) or (FAKE_SECRET_PREFIX in hand_out)
+    hand_ok = (
+        p_hand.returncode == 0
+        and ("## 会话交接摘要" in hand_out)
+        and ("### 任务目标" in hand_out)
+        and ("### 关键文件" in hand_out)
+        and ("### 性能与体积热点" in hand_out)
+        and ("### 发现的问题与阻塞" in hand_out)
+        and ("### 最近 3 步操作" in hand_out)
+        and ("[REDACTED:" in hand_out)
+        and ("compaction_thrashing" in hand_out)
+        and (not hand_leaked)
+        and (not _has_nan_or_inf(hand_out))
+    )
+    checks.append(
+        (
+            "CLI `handoff` (#1790 fixture, REDACTED Markdown, 0 raw secret)",
+            hand_ok,
+            f"rc={p_hand.returncode}, lines={len(hand_out.splitlines())}, redacted_marker={'[REDACTED:' in hand_out}, secret_leaked={hand_leaked}",
+        )
+    )
+
+    return checks
+
+
 def run_html_export_and_edge_check(
     bin_path: Path,
     fixtures: FixturePaths,
@@ -2143,16 +2389,23 @@ def run_html_export_and_edge_check(
         )
     )
 
-    # 5. Verify Chinese default labels, `已脱敏: 25 项`, `1.35M` billed input, ZERO raw fake secret,
+    # 5. Verify Chinese default labels, Story + Top Touched Files + dual pprof Hotspot tables,
+    #    `已脱敏: 25 项`, `1.35M` billed input, ZERO `ZgotmplZ`, ZERO raw fake secret,
     #    zero NaN/Infinity, and compaction_thrashing finding visible.
     secret_leaked = (FAKE_SECRET in html) or (FAKE_SECRET_PREFIX in html)
     has_nan = _has_nan_or_inf(html)
+    has_zgotmplz = "ZgotmplZ" in html
     has_thrash = bool(re.search(r"compaction[_ ]thrashing", html, re.I))
     has_zh_headings = all(
         tok in html
         for tok in (
             'lang="zh-CN"',
+            "会话故事与活跃耗时",
+            "高频触达文件",
             "上下文心电图 (Context ECG)",
+            "性能与体积热点 (pprof)",
+            "耗时热点 (Time)",
+            "输出体积热点 (Bytes)",
             "压缩与缓存断裂台账",
             "诊断发现",
             "规则覆盖矩阵",
@@ -2162,9 +2415,10 @@ def run_html_export_and_edge_check(
     has_billed_135m = "1.35M" in html
     checks.append(
         (
-            "HTML Chinese Default + `已脱敏: 25 项` + `1.35M` + 0 Secret/NaN",
+            "HTML Linear Story + pprof Hotspots + `已脱敏: 25 项` + `1.35M` + 0 Secret/ZgotmplZ",
             (not secret_leaked)
             and (not has_nan)
+            and (not has_zgotmplz)
             and has_thrash
             and has_zh_headings
             and has_redacted_25
@@ -2172,7 +2426,7 @@ def run_html_export_and_edge_check(
             (
                 f"zh_headings={has_zh_headings}, redacted_25={has_redacted_25}, "
                 f"billed_135m={has_billed_135m}, compaction_thrashing={has_thrash}, "
-                f"secret_leaked={secret_leaked}, nan_or_inf={has_nan}"
+                f"zgotmplz={has_zgotmplz}, secret_leaked={secret_leaked}, nan_or_inf={has_nan}"
             ),
         )
     )
@@ -2339,8 +2593,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         all_checks: List[Tuple[str, bool, str]] = []
 
-        # Phase A: IR-level Kiro Format A nil-vs-0 epistemic check (before PTY appends to fixtures)
+        # Phase A: IR-level Kiro Format A nil-vs-0 epistemic check + CLI top/handoff checks (before PTY appends)
         all_checks.append(run_kiro_cli_epistemic_check(bin_path, fixtures))
+        all_checks.extend(run_cli_top_and_handoff_checks(bin_path, fixtures))
 
         # Phase B: Zero-JS Offline HTML Export + Headless Edge Screenshot (on pristine #1790 fixture)
         html_checks = run_html_export_and_edge_check(

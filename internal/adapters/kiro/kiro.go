@@ -483,6 +483,9 @@ func discoverFormatAFile(jsonPath string, opts adapters.ParseOptions) (ir.TraceS
 
 	updatedISO := meta.UpdatedAt
 	if updatedISO == "" {
+		updatedISO = meta.CreatedAt
+	}
+	if updatedISO == "" {
 		updatedISO = latestMod.UTC().Format(time.RFC3339Nano)
 	}
 	startedISO := meta.CreatedAt
@@ -756,7 +759,7 @@ func parseFormatA(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 									}
 								}
 								promptText := strings.Join(parts, "\n")
-								if title == "" && promptText != "" {
+								if title == "" && sourceutil.CleanTitleText(promptText) != "" {
 									title = promptText
 								}
 								var ts time.Time
@@ -949,11 +952,14 @@ func parseFormatA(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 	}
 	if !latestTS.IsZero() {
 		updatedISO = latestTS.UTC().Format(time.RFC3339Nano)
+	} else if originISO != "" {
+		updatedISO = originISO
 	} else if !latestMod.IsZero() {
 		updatedISO = latestMod.UTC().Format(time.RFC3339Nano)
-		if originISO == "" {
-			originISO = updatedISO
-		}
+		originISO = updatedISO
+	}
+	if originISO == "" {
+		originISO = updatedISO
 	}
 	if !originTS.IsZero() && !latestTS.IsZero() {
 		d := latestTS.Sub(originTS).Milliseconds()
@@ -1091,13 +1097,40 @@ func parseFormatA(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 			})
 		}
 	} else {
-		// Map turn index -> list of round indices belonging to that turn.
+		// Map turn index -> list of raw round indices belonging to that turn.
 		turnRounds := make(map[int][]int)
-		for rIdx, pr := range roundsRaw {
-			turnRounds[pr.turnIdx] = append(turnRounds[pr.turnIdx], rIdx)
+		for rawIdx, pr := range roundsRaw {
+			turnRounds[pr.turnIdx] = append(turnRounds[pr.turnIdx], rawIdx)
 		}
 
-		// Emit turn spans.
+		// Precompute which rounds get turn-level estimated context occupancy from user_turn_metadatas.
+		roundPct := make(map[int]float64)
+		for tIdx, rIndices := range turnRounds {
+			if len(rIndices) == 0 {
+				continue
+			}
+			utmIdx := turns[tIdx].utmIdx
+			if utmIdx >= 0 && utmIdx < len(utms) {
+				u := utms[utmIdx]
+				endPct := u.ContextUsagePercentage
+				if u.FinalContextUsagePercentage != nil && *u.FinalContextUsagePercentage > 0 {
+					endPct = *u.FinalContextUsagePercentage
+				}
+				if endPct > 0 {
+					roundPct[rIndices[len(rIndices)-1]] = endPct
+				}
+				if len(rIndices) > 1 && u.ContextUsagePercentage > 0 && u.ContextUsagePercentage != endPct {
+					roundPct[rIndices[0]] = u.ContextUsagePercentage
+				}
+			}
+		}
+		if len(roundPct) == 0 && len(roundsRaw) > 0 && fallbackCtxPct > 0 {
+			roundPct[len(roundsRaw)-1] = fallbackCtxPct
+		}
+
+		// Emit each turn immediately followed by its own rounds, thinking spans, and tool calls
+		// in exact chronological parent-child tree order.
+		rounds = make([]ir.TraceRound, 0, len(roundsRaw))
 		for tIdx, t := range turns {
 			var tStartOff, tEndOff, tDurMs *int64
 			var wallISO string
@@ -1149,206 +1182,180 @@ func parseFormatA(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 				TerminalObserved: true,
 				SourceRef:        t.sourceRef,
 			})
-		}
 
-		// Precompute which rounds get turn-level estimated context occupancy from user_turn_metadatas.
-		roundPct := make(map[int]float64)
-		for tIdx, rIndices := range turnRounds {
-			if len(rIndices) == 0 {
-				continue
-			}
-			utmIdx := turns[tIdx].utmIdx
-			if utmIdx >= 0 && utmIdx < len(utms) {
-				u := utms[utmIdx]
-				endPct := u.ContextUsagePercentage
-				if u.FinalContextUsagePercentage != nil && *u.FinalContextUsagePercentage > 0 {
-					endPct = *u.FinalContextUsagePercentage
+			rIndices := turnRounds[tIdx]
+			for _, rawIdx := range rIndices {
+				pr := roundsRaw[rawIdx]
+				rIdx := len(rounds)
+				roundSpanID := fmt.Sprintf("span-round-%d", rIdx+1)
+
+				var utm *formatAUserTurn
+				if pr.utmIdx >= 0 && pr.utmIdx < len(utms) {
+					utm = &utms[pr.utmIdx]
+				} else if t.utmIdx >= 0 && t.utmIdx < len(utms) {
+					utm = &utms[t.utmIdx]
 				}
-				if endPct > 0 {
-					roundPct[rIndices[len(rIndices)-1]] = endPct
+
+				model := defaultModel
+				if utm != nil && cleanModelName(utm.Model) != "" {
+					model = cleanModelName(utm.Model)
 				}
-				if len(rIndices) > 1 && u.ContextUsagePercentage > 0 && u.ContextUsagePercentage != endPct {
-					roundPct[rIndices[0]] = u.ContextUsagePercentage
+
+				// Strict epistemic check: Kiro Format A hardcodes 0 tokens even with activity.
+				var lanes ir.TokenLanes
+				var unavailable bool
+				if utm != nil && len(rIndices) == 1 {
+					lanes, unavailable = evaluateFormatAUsage(utm)
+				} else {
+					// Either no utm, or multi-round turn where per-round tokens are absent (and Format A hardcodes 0 anyway).
+					lanes = ir.TokenLanes{Basis: ir.UsageUnavailable}
+					unavailable = true
 				}
-			}
-		}
-		if len(roundPct) == 0 && len(roundsRaw) > 0 && fallbackCtxPct > 0 {
-			roundPct[len(roundsRaw)-1] = fallbackCtxPct
-		}
+				if unavailable {
+					sawUnavailableTokens = true
+				}
 
-		// Emit rounds, thinking spans, and tool call spans.
-		rounds = make([]ir.TraceRound, 0, len(roundsRaw))
-		for rIdx, pr := range roundsRaw {
-			roundSpanID := fmt.Sprintf("span-round-%d", rIdx+1)
-			t := turns[pr.turnIdx]
+				pct := roundPct[rawIdx]
+				occ, occBasis, winPtr := computeEstimatedOccupancy(pct, windowTokens)
 
-			var utm *formatAUserTurn
-			if pr.utmIdx >= 0 && pr.utmIdx < len(utms) {
-				utm = &utms[pr.utmIdx]
-			} else if t.utmIdx >= 0 && t.utmIdx < len(utms) {
-				utm = &utms[t.utmIdx]
-			}
+				var textPreview string
+				if len(pr.textParts) > 0 {
+					textPreview = sourceutil.FormatPreview(strings.Join(pr.textParts, "\n"), opts, redactionCounts)
+				}
 
-			model := defaultModel
-			if utm != nil && cleanModelName(utm.Model) != "" {
-				model = cleanModelName(utm.Model)
-			}
-
-			// Strict epistemic check: Kiro Format A hardcodes 0 tokens even with activity.
-			var lanes ir.TokenLanes
-			var unavailable bool
-			rIndices := turnRounds[pr.turnIdx]
-			if utm != nil && len(rIndices) == 1 {
-				lanes, unavailable = evaluateFormatAUsage(utm)
-			} else {
-				// Either no utm, or multi-round turn where per-round tokens are absent (and Format A hardcodes 0 anyway).
-				lanes = ir.TokenLanes{Basis: ir.UsageUnavailable}
-				unavailable = true
-			}
-			if unavailable {
-				sawUnavailableTokens = true
-			}
-
-			pct := roundPct[rIdx]
-			occ, occBasis, winPtr := computeEstimatedOccupancy(pct, windowTokens)
-
-			var textPreview string
-			if len(pr.textParts) > 0 {
-				textPreview = sourceutil.FormatPreview(strings.Join(pr.textParts, "\n"), opts, redactionCounts)
-			}
-
-			lanesCopy := lanes
-			refCopy := pr.sourceRef
-			spans = append(spans, ir.TraceSpan{
-				SpanID:           roundSpanID,
-				ParentSpanID:     t.spanID,
-				ClockDomainID:    "root",
-				Kind:             ir.SpanModelRound,
-				Label:            roundLabel(rIdx+1, model),
-				RoundIndex:       ir.IntPtr(rIdx),
-				StartOffsetMs:    nil,
-				EndOffsetMs:      nil,
-				DurationMs:       nil,
-				Outcome:          ir.OutcomeSucceeded,
-				Usage:            &lanesCopy,
-				TextPreview:      textPreview,
-				StartObserved:    true,
-				TerminalObserved: true,
-				SourceRef:        &refCopy,
-			})
-
-			if len(pr.thinkingParts) > 0 {
+				lanesCopy := lanes
+				refCopy := pr.sourceRef
 				spans = append(spans, ir.TraceSpan{
-					SpanID:           fmt.Sprintf("span-thinking-%d", rIdx+1),
-					ParentSpanID:     roundSpanID,
+					SpanID:           roundSpanID,
+					ParentSpanID:     t.spanID,
 					ClockDomainID:    "root",
-					Kind:             ir.SpanThinking,
-					Label:            "Thinking",
+					Kind:             ir.SpanModelRound,
+					Label:            roundLabel(rIdx+1, model),
 					RoundIndex:       ir.IntPtr(rIdx),
+					StartOffsetMs:    nil,
+					EndOffsetMs:      nil,
+					DurationMs:       nil,
 					Outcome:          ir.OutcomeSucceeded,
-					TextPreview:      sourceutil.FormatPreview(strings.Join(pr.thinkingParts, "\n"), opts, redactionCounts),
+					Usage:            &lanesCopy,
+					TextPreview:      textPreview,
 					StartObserved:    true,
 					TerminalObserved: true,
 					SourceRef:        &refCopy,
 				})
-			}
 
-			toolSpanIDs := make([]string, 0, len(pr.tools))
-			for _, pt := range pr.tools {
-				toolCounter++
-				toolSpanID := fmt.Sprintf("span-tool-%d", toolCounter)
-				pt.spanID = toolSpanID
-				pt.roundIdx = rIdx
-				toolSpanIDs = append(toolSpanIDs, toolSpanID)
-
-				cat := sourceutil.ClassifyToolCategory(pt.name)
-				targetPath, lineRange, cmdSig, isVerify := extractKiroAToolInput(pt.name, cat, pt.inputRaw)
-				argsStr := strings.TrimSpace(string(pt.inputRaw))
-				argsBytes := int64(len(argsStr))
-
-				srcRef := pt.sourceRef
-				detail := &ir.ToolSpanDetail{
-					ToolName:          pt.name,
-					ToolCategory:      cat,
-					CallID:            pt.callID,
-					TargetPath:        targetPath,
-					TargetLineRange:   lineRange,
-					CommandSignature:  cmdSig,
-					IsVerificationCmd: isVerify,
-					ArgsBytes:         ir.Int64Ptr(argsBytes),
-					ArgsHash:          sourceutil.HashPrefix16(argsStr),
-					ArgsPreview:       sourceutil.FormatPreview(argsStr, opts, redactionCounts),
-					SourceRef:         &srcRef,
-				}
-
-				outcome := ir.OutcomeUnknown
-				termObserved := false
-				if pt.gotResult {
-					termObserved = true
-					totalToolOutputBytes += pt.outputBytes
-					detail.OutputBytes = ir.Int64Ptr(pt.outputBytes)
-					detail.OutputEstimatedTokens = ir.Int64Ptr(sourceutil.EstimatedTokens(pt.outputBytes))
-					detail.OutputHash = sourceutil.HashPrefix16(pt.outputText)
-					detail.OutputPreview = sourceutil.FormatPreview(pt.outputText, opts, redactionCounts)
-					detail.ExitCode = pt.exitCode
-					detail.IsError = ir.BoolPtr(pt.isError)
-					detail.ResultSourceRef = pt.resultRef
-					if pt.cancelled {
-						outcome = ir.OutcomeCancelled
-					} else if pt.isError {
-						outcome = ir.OutcomeFailed
-						detail.ErrorKind = "tool_error"
-					} else {
-						outcome = ir.OutcomeSucceeded
-					}
-				} else {
-					integrityIssues = append(integrityIssues, ir.IntegrityIssue{
-						Code:   ir.IntegrityUnresolvedTerminalSpan,
-						SpanID: toolSpanID,
-						Detail: fmt.Sprintf("Format A toolUse %q (%s) has no matching ToolResults", pt.callID, pt.name),
+				if len(pr.thinkingParts) > 0 {
+					spans = append(spans, ir.TraceSpan{
+						SpanID:           fmt.Sprintf("span-thinking-%d", rIdx+1),
+						ParentSpanID:     roundSpanID,
+						ClockDomainID:    "root",
+						Kind:             ir.SpanThinking,
+						Label:            "Thinking",
+						RoundIndex:       ir.IntPtr(rIdx),
+						Outcome:          ir.OutcomeSucceeded,
+						TextPreview:      sourceutil.FormatPreview(strings.Join(pr.thinkingParts, "\n"), opts, redactionCounts),
+						StartObserved:    true,
+						TerminalObserved: true,
+						SourceRef:        &refCopy,
 					})
 				}
 
-				toolLabel := pt.name
-				if targetPath != "" {
-					toolLabel = pt.name + " " + filepath.Base(targetPath)
-				} else if cmdSig != "" {
-					toolLabel = pt.name + ": " + sourceutil.TruncatePreview(cmdSig, 48)
+				toolSpanIDs := make([]string, 0, len(pr.tools))
+				for _, pt := range pr.tools {
+					toolCounter++
+					toolSpanID := fmt.Sprintf("span-tool-%d", toolCounter)
+					pt.spanID = toolSpanID
+					pt.roundIdx = rIdx
+					toolSpanIDs = append(toolSpanIDs, toolSpanID)
+
+					cat := sourceutil.ClassifyToolCategory(pt.name)
+					targetPath, lineRange, cmdSig, isVerify := extractKiroAToolInput(pt.name, cat, pt.inputRaw)
+					argsStr := strings.TrimSpace(string(pt.inputRaw))
+					argsBytes := int64(len(argsStr))
+
+					srcRef := pt.sourceRef
+					detail := &ir.ToolSpanDetail{
+						ToolName:          pt.name,
+						ToolCategory:      cat,
+						CallID:            pt.callID,
+						TargetPath:        targetPath,
+						TargetLineRange:   lineRange,
+						CommandSignature:  cmdSig,
+						IsVerificationCmd: isVerify,
+						ArgsBytes:         ir.Int64Ptr(argsBytes),
+						ArgsHash:          sourceutil.HashPrefix16(argsStr),
+						ArgsPreview:       sourceutil.FormatPreview(argsStr, opts, redactionCounts),
+						SourceRef:         &srcRef,
+					}
+
+					outcome := ir.OutcomeUnknown
+					termObserved := false
+					if pt.gotResult {
+						termObserved = true
+						totalToolOutputBytes += pt.outputBytes
+						detail.OutputBytes = ir.Int64Ptr(pt.outputBytes)
+						detail.OutputEstimatedTokens = ir.Int64Ptr(sourceutil.EstimatedTokens(pt.outputBytes))
+						detail.OutputHash = sourceutil.HashPrefix16(pt.outputText)
+						detail.OutputPreview = sourceutil.FormatPreview(pt.outputText, opts, redactionCounts)
+						detail.ExitCode = pt.exitCode
+						detail.IsError = ir.BoolPtr(pt.isError)
+						detail.ResultSourceRef = pt.resultRef
+						if pt.cancelled {
+							outcome = ir.OutcomeCancelled
+						} else if pt.isError {
+							outcome = ir.OutcomeFailed
+							detail.ErrorKind = "tool_error"
+						} else {
+							outcome = ir.OutcomeSucceeded
+						}
+					} else {
+						integrityIssues = append(integrityIssues, ir.IntegrityIssue{
+							Code:   ir.IntegrityUnresolvedTerminalSpan,
+							SpanID: toolSpanID,
+							Detail: fmt.Sprintf("Format A toolUse %q (%s) has no matching ToolResults", pt.callID, pt.name),
+						})
+					}
+
+					toolLabel := pt.name
+					if targetPath != "" {
+						toolLabel = pt.name + " " + filepath.Base(targetPath)
+					} else if cmdSig != "" {
+						toolLabel = pt.name + ": " + sourceutil.TruncatePreview(cmdSig, 48)
+					}
+
+					spans = append(spans, ir.TraceSpan{
+						SpanID:           toolSpanID,
+						ParentSpanID:     roundSpanID,
+						ClockDomainID:    "root",
+						Kind:             ir.SpanToolCall,
+						Label:            toolLabel,
+						RoundIndex:       ir.IntPtr(rIdx),
+						StartOffsetMs:    nil,
+						EndOffsetMs:      nil,
+						DurationMs:       nil, // Format A lacks per-tool timestamps
+						Outcome:          outcome,
+						Tool:             detail,
+						StartObserved:    true,
+						TerminalObserved: termObserved,
+						SourceRef:        &srcRef,
+					})
 				}
 
-				spans = append(spans, ir.TraceSpan{
-					SpanID:           toolSpanID,
-					ParentSpanID:     roundSpanID,
-					ClockDomainID:    "root",
-					Kind:             ir.SpanToolCall,
-					Label:            toolLabel,
-					RoundIndex:       ir.IntPtr(rIdx),
-					StartOffsetMs:    nil,
-					EndOffsetMs:      nil,
-					DurationMs:       nil, // Format A lacks per-tool timestamps
-					Outcome:          outcome,
-					Tool:             detail,
-					StartObserved:    true,
-					TerminalObserved: termObserved,
-					SourceRef:        &srcRef,
+				rounds = append(rounds, ir.TraceRound{
+					RoundIndex:               rIdx,
+					TurnID:                   t.turnID,
+					ClockDomainID:            "root",
+					SpanID:                   roundSpanID,
+					Model:                    model,
+					StartOffsetMs:            nil,
+					DurationMs:               nil,
+					Usage:                    lanes,
+					ContextOccupancyTokens:   occ,
+					ContextOccupancyBasis:    occBasis,
+					ContextWindowLimitTokens: winPtr,
+					PrecedingToolOutputBytes: pr.precedingToolByte,
+					ToolCallSpanIDs:          toolSpanIDs,
 				})
 			}
-
-			rounds = append(rounds, ir.TraceRound{
-				RoundIndex:               rIdx,
-				TurnID:                   t.turnID,
-				ClockDomainID:            "root",
-				SpanID:                   roundSpanID,
-				Model:                    model,
-				StartOffsetMs:            nil,
-				DurationMs:               nil,
-				Usage:                    lanes,
-				ContextOccupancyTokens:   occ,
-				ContextOccupancyBasis:    occBasis,
-				ContextWindowLimitTokens: winPtr,
-				PrecedingToolOutputBytes: pr.precedingToolByte,
-				ToolCallSpanIDs:          toolSpanIDs,
-			})
 		}
 	}
 
@@ -1763,6 +1770,9 @@ func discoverFormatBFile(sessionJSONPath string, opts adapters.ParseOptions) (ir
 
 	updatedISO := sj.LastModifiedAt
 	if updatedISO == "" {
+		updatedISO = sj.CreatedAt
+	}
+	if updatedISO == "" {
 		updatedISO = latestMod.UTC().Format(time.RFC3339Nano)
 	}
 	startedISO := sj.CreatedAt
@@ -1893,13 +1903,15 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 	subagentSessionIDs := discoverFormatBChildren(sessDir, nativeID)
 
 	type turnB struct {
-		turnID   string
-		spanID   string
-		startTS  time.Time
-		endTS    time.Time
-		outcome  ir.SpanOutcome
-		closed   bool
-		startRef *ir.SourceByteRef
+		seq        int
+		turnID     string
+		spanID     string
+		promptText string
+		startTS    time.Time
+		endTS      time.Time
+		outcome    ir.SpanOutcome
+		closed     bool
+		startRef   *ir.SourceByteRef
 	}
 
 	type toolB struct {
@@ -1923,6 +1935,7 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 	}
 
 	type roundB struct {
+		seq               int
 		turnID            string
 		turnSpanID        string
 		respMsgID         string
@@ -1941,6 +1954,7 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 	}
 
 	type waitB struct {
+		seq            int
 		key            string
 		toolCallID     string
 		modelToolUseID string
@@ -1955,6 +1969,7 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 	}
 
 	type errEventB struct {
+		seq        int
 		turnSpanID string
 		errorType  string
 		message    string
@@ -1963,6 +1978,7 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 	}
 
 	var (
+		eventSeq         int
 		turns            []*turnB
 		turnByID         = make(map[string]*turnB)
 		curTurn          *turnB
@@ -1974,12 +1990,18 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 		errEvents        []*errEventB
 		pendingToolBytes int64
 		lastAnchorTS     time.Time
+		lastUserPrompt   string
 		originTS         time.Time
 		latestTS         time.Time
 		title            = sj.Title
 		sawCtxPct        bool
 		hasMessages      bool
 	)
+
+	nextSeq := func() int {
+		eventSeq++
+		return eventSeq
+	}
 
 	observeTS := func(ts time.Time) {
 		if ts.IsZero() {
@@ -2014,12 +2036,15 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 			tid = fmt.Sprintf("turn-%d", idx)
 		}
 		t := &turnB{
-			turnID:   tid,
-			spanID:   fmt.Sprintf("span-turn-%d", idx),
-			startTS:  ts,
-			outcome:  ir.OutcomeUnknown,
-			startRef: ref,
+			seq:        nextSeq(),
+			turnID:     tid,
+			spanID:     fmt.Sprintf("span-turn-%d", idx),
+			promptText: lastUserPrompt,
+			startTS:    ts,
+			outcome:    ir.OutcomeUnknown,
+			startRef:   ref,
 		}
+		lastUserPrompt = ""
 		turns = append(turns, t)
 		turnByID[tid] = t
 		curTurn = t
@@ -2028,6 +2053,7 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 
 	startRound := func(t *turnB, respMsgID, model string, ts time.Time, ref ir.SourceByteRef) *roundB {
 		r := &roundB{
+			seq:               nextSeq(),
 			turnID:            t.turnID,
 			turnSpanID:        t.spanID,
 			respMsgID:         respMsgID,
@@ -2104,12 +2130,15 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 									tid = fmt.Sprintf("turn-%d", idx)
 								}
 								t := &turnB{
-									turnID:   tid,
-									spanID:   fmt.Sprintf("span-turn-%d", idx),
-									startTS:  ts,
-									outcome:  ir.OutcomeUnknown,
-									startRef: &refCopy,
+									seq:        nextSeq(),
+									turnID:     tid,
+									spanID:     fmt.Sprintf("span-turn-%d", idx),
+									promptText: lastUserPrompt,
+									startTS:    ts,
+									outcome:    ir.OutcomeUnknown,
+									startRef:   &refCopy,
 								}
+								lastUserPrompt = ""
 								turns = append(turns, t)
 								turnByID[tid] = t
 								curTurn = t
@@ -2126,8 +2155,11 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 								curRound = nil
 
 							case "user":
-								if content := extractJSONStringOrRaw(pl.Content); content != "" && title == "" {
-									title = content
+								if content := extractJSONStringOrRaw(pl.Content); content != "" {
+									lastUserPrompt = content
+									if title == "" && sourceutil.CleanTitleText(content) != "" {
+										title = content
+									}
 								}
 								if !ts.IsZero() {
 									lastAnchorTS = ts
@@ -2249,12 +2281,20 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 									key = env.ID
 								}
 								turnSpanID := "span-session"
-								if curTurn != nil {
+								if tid != "" {
+									if t, ok := turnByID[tid]; ok {
+										turnSpanID = t.spanID
+									} else if curTurn != nil {
+										turnSpanID = curTurn.spanID
+									}
+								} else if curTurn != nil {
 									turnSpanID = curTurn.spanID
 								}
 								wb := &waitB{
+									seq:            nextSeq(),
 									key:            key,
 									toolCallID:     pl.ToolCallID,
+									modelToolUseID: pl.ModelToolUseID,
 									interactionTyp: pl.InteractionType,
 									question:       pl.Question,
 									turnSpanID:     turnSpanID,
@@ -2340,10 +2380,17 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 									}
 									if json.Unmarshal(pl.Value, &evErr) == nil {
 										turnSpanID := "span-session"
-										if curTurn != nil {
+										if tid != "" {
+											if t, ok := turnByID[tid]; ok {
+												turnSpanID = t.spanID
+											} else if curTurn != nil {
+												turnSpanID = curTurn.spanID
+											}
+										} else if curTurn != nil {
 											turnSpanID = curTurn.spanID
 										}
 										errEvents = append(errEvents, &errEventB{
+											seq:        nextSeq(),
 											turnSpanID: turnSpanID,
 											errorType:  evErr.ErrorType,
 											message:    evErr.Message,
@@ -2386,11 +2433,14 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 	}
 	if !latestTS.IsZero() {
 		updatedISO = latestTS.UTC().Format(time.RFC3339Nano)
+	} else if originISO != "" {
+		updatedISO = originISO
 	} else if !latestMod.IsZero() {
 		updatedISO = latestMod.UTC().Format(time.RFC3339Nano)
-		if originISO == "" {
-			originISO = updatedISO
-		}
+		originISO = updatedISO
+	}
+	if originISO == "" {
+		originISO = updatedISO
 	}
 	if !originTS.IsZero() && !latestTS.IsZero() {
 		d := latestTS.Sub(originTS).Milliseconds()
@@ -2430,284 +2480,111 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 		TerminalObserved: true,
 	})
 
-	// Emit turn spans.
+	// Group rounds, waits, and errors under their enclosing turn in exact chronological
+	// sequence order so spans ALWAYS obey Session -> Turn k -> Turn k's children -> Turn k+1.
+	type turnChildB struct {
+		seq   int
+		round *roundB
+		wait  *waitB
+		errEv *errEventB
+	}
+	type sessionEntryB struct {
+		seq     int
+		turnIdx int
+		turn    *turnB
+		wait    *waitB
+		errEv   *errEventB
+	}
+
+	turnSpanExists := make(map[string]bool, len(turns))
+	sessionEntries := make([]sessionEntryB, 0, len(turns)+len(waits)+len(errEvents))
 	for i, t := range turns {
-		sOff := offsetOf(t.startTS)
-		eOff := offsetOf(t.endTS)
-		var dur *int64
-		if !t.startTS.IsZero() && !t.endTS.IsZero() {
-			d := t.endTS.Sub(t.startTS).Milliseconds()
-			if d >= 0 {
-				dur = &d
-			} else {
-				integrityIssues = append(integrityIssues, ir.IntegrityIssue{
-					Code:   ir.IntegrityNegativeDuration,
-					SpanID: t.spanID,
-					Detail: fmt.Sprintf("turn duration %dms < 0", d),
-				})
-			}
-		}
-		var wallISO string
-		if !t.startTS.IsZero() {
-			wallISO = t.startTS.UTC().Format(time.RFC3339Nano)
-		}
-		spans = append(spans, ir.TraceSpan{
-			SpanID:           t.spanID,
-			ParentSpanID:     "span-session",
-			ClockDomainID:    "root",
-			Kind:             ir.SpanTurn,
-			Label:            fmt.Sprintf("Turn %d", i+1),
-			StartOffsetMs:    sOff,
-			EndOffsetMs:      eOff,
-			DurationMs:       dur,
-			WallStartISO:     wallISO,
-			Outcome:          t.outcome,
-			StartObserved:    true,
-			TerminalObserved: t.closed,
-			SourceRef:        t.startRef,
+		turnSpanExists[t.spanID] = true
+		sessionEntries = append(sessionEntries, sessionEntryB{
+			seq:     t.seq,
+			turnIdx: i,
+			turn:    t,
 		})
 	}
 
-	// Emit rounds, thinking spans, and tool_call spans.
+	childrenByTurn := make(map[string][]turnChildB, len(turns))
+	for _, rb := range roundsRaw {
+		childrenByTurn[rb.turnSpanID] = append(childrenByTurn[rb.turnSpanID], turnChildB{
+			seq:   rb.seq,
+			round: rb,
+		})
+	}
+	for _, wb := range waits {
+		if turnSpanExists[wb.turnSpanID] {
+			childrenByTurn[wb.turnSpanID] = append(childrenByTurn[wb.turnSpanID], turnChildB{
+				seq:  wb.seq,
+				wait: wb,
+			})
+		} else {
+			wb.turnSpanID = "span-session"
+			sessionEntries = append(sessionEntries, sessionEntryB{
+				seq:  wb.seq,
+				wait: wb,
+			})
+		}
+	}
+	for _, ee := range errEvents {
+		if turnSpanExists[ee.turnSpanID] {
+			childrenByTurn[ee.turnSpanID] = append(childrenByTurn[ee.turnSpanID], turnChildB{
+				seq:   ee.seq,
+				errEv: ee,
+			})
+		} else {
+			ee.turnSpanID = "span-session"
+			sessionEntries = append(sessionEntries, sessionEntryB{
+				seq:   ee.seq,
+				errEv: ee,
+			})
+		}
+	}
+
+	sort.SliceStable(sessionEntries, func(i, j int) bool {
+		return sessionEntries[i].seq < sessionEntries[j].seq
+	})
+	for tid := range childrenByTurn {
+		kids := childrenByTurn[tid]
+		sort.SliceStable(kids, func(i, j int) bool {
+			return kids[i].seq < kids[j].seq
+		})
+		childrenByTurn[tid] = kids
+	}
+
+	// Pre-assign deterministic tool span IDs in emission order so SpanWait DependencySpanIDs
+	// always resolve cleanly even if an interaction arrives before or after its tool_call.
+	preToolCounter := 0
+	for _, ent := range sessionEntries {
+		if ent.turn == nil {
+			continue
+		}
+		for _, ch := range childrenByTurn[ent.turn.spanID] {
+			if ch.round == nil {
+				continue
+			}
+			for _, tb := range ch.round.tools {
+				preToolCounter++
+				tb.spanID = fmt.Sprintf("span-tool-%d", preToolCounter)
+			}
+		}
+	}
+
 	rounds := make([]ir.TraceRound, 0, len(roundsRaw))
 	toolCounter := 0
+	waitCounter := 0
+	errCounter := 0
 	var totalToolOutputBytes int64
 	defaultModel := ""
 	if len(models) > 0 {
 		defaultModel = models[0]
 	}
 
-	for rIdx, rb := range roundsRaw {
-		roundSpanID := fmt.Sprintf("span-round-%d", rIdx+1)
-		model := rb.model
-		if model == "" {
-			model = defaultModel
-		}
-
-		startTS := rb.anchorTS
-		if startTS.IsZero() || (!rb.startTS.IsZero() && startTS.After(rb.startTS)) {
-			startTS = rb.startTS
-		}
-		endTS := rb.endTS
-		if endTS.IsZero() {
-			endTS = startTS
-		}
-		sOff := offsetOf(startTS)
-		eOff := offsetOf(endTS)
-		var durMs *int64
-		if !startTS.IsZero() && !endTS.IsZero() {
-			d := endTS.Sub(startTS).Milliseconds()
-			if d >= 0 {
-				durMs = &d
-			}
-		}
-		var wallISO string
-		if !startTS.IsZero() {
-			wallISO = startTS.UTC().Format(time.RFC3339Nano)
-		}
-
-		// Billed tokens are always unavailable in Kiro Format B.
-		lanes := ir.TokenLanes{Basis: ir.UsageUnavailable}
-		// ONLY compute estimated ContextOccupancyTokens when skillCatalogueContextWindow.tokens > 0!
-		var occ *int64
-		occBasis := ir.OccupancyUnavailable
-		var winPtr *int64
-		if rb.hasCtxPct {
-			occ, occBasis, winPtr = computeEstimatedOccupancy(rb.ctxPct, windowTokens)
-		} else if windowTokens > 0 {
-			w := windowTokens
-			winPtr = &w
-		}
-
-		var textPreview string
-		if len(rb.textParts) > 0 {
-			textPreview = sourceutil.FormatPreview(strings.Join(rb.textParts, "\n"), opts, redactionCounts)
-		}
-
-		lanesCopy := lanes
-		refCopy := rb.sourceRef
-		spans = append(spans, ir.TraceSpan{
-			SpanID:           roundSpanID,
-			ParentSpanID:     rb.turnSpanID,
-			ClockDomainID:    "root",
-			Kind:             ir.SpanModelRound,
-			Label:            roundLabel(rIdx+1, model),
-			RoundIndex:       ir.IntPtr(rIdx),
-			StartOffsetMs:    sOff,
-			EndOffsetMs:      eOff,
-			DurationMs:       durMs,
-			WallStartISO:     wallISO,
-			Outcome:          ir.OutcomeSucceeded,
-			Usage:            &lanesCopy,
-			TextPreview:      textPreview,
-			StartObserved:    true,
-			TerminalObserved: true,
-			SourceRef:        &refCopy,
-		})
-
-		if len(rb.reasoningParts) > 0 {
-			spans = append(spans, ir.TraceSpan{
-				SpanID:           fmt.Sprintf("span-thinking-%d", rIdx+1),
-				ParentSpanID:     roundSpanID,
-				ClockDomainID:    "root",
-				Kind:             ir.SpanThinking,
-				Label:            "Reasoning",
-				RoundIndex:       ir.IntPtr(rIdx),
-				StartOffsetMs:    offsetOf(rb.startTS),
-				EndOffsetMs:      eOff,
-				DurationMs:       durMs,
-				WallStartISO:     wallISO,
-				Outcome:          ir.OutcomeSucceeded,
-				TextPreview:      sourceutil.FormatPreview(strings.Join(rb.reasoningParts, "\n"), opts, redactionCounts),
-				StartObserved:    true,
-				TerminalObserved: true,
-				SourceRef:        &refCopy,
-			})
-		}
-
-		toolSpanIDs := make([]string, 0, len(rb.tools))
-		for _, tb := range rb.tools {
-			toolCounter++
-			toolSpanID := fmt.Sprintf("span-tool-%d", toolCounter)
-			tb.spanID = toolSpanID
-			toolSpanIDs = append(toolSpanIDs, toolSpanID)
-
-			cat := sourceutil.ClassifyToolCategory(tb.name)
-			targetPath, lineRange, cmdSig, isVerify := extractKiroBToolInput(tb.name, cat, tb.argsRaw)
-			argsStr := strings.TrimSpace(string(tb.argsRaw))
-			argsBytes := int64(len(argsStr))
-
-			tStartOff := offsetOf(tb.startTS)
-			var tEndOff, tDurMs *int64
-			var tWallISO string
-			if !tb.startTS.IsZero() {
-				tWallISO = tb.startTS.UTC().Format(time.RFC3339Nano)
-			}
-
-			srcRef := tb.sourceRef
-			detail := &ir.ToolSpanDetail{
-				ToolName:          tb.name,
-				ToolCategory:      cat,
-				CallID:            tb.callID,
-				TargetPath:        targetPath,
-				TargetLineRange:   lineRange,
-				CommandSignature:  cmdSig,
-				IsVerificationCmd: isVerify,
-				ArgsBytes:         ir.Int64Ptr(argsBytes),
-				ArgsHash:          sourceutil.HashPrefix16(argsStr),
-				ArgsPreview:       sourceutil.FormatPreview(argsStr, opts, redactionCounts),
-				SourceRef:         &srcRef,
-			}
-
-			outcome := ir.OutcomeUnknown
-			termObserved := false
-			if tb.gotResult {
-				termObserved = true
-				totalToolOutputBytes += tb.outputBytes
-				detail.OutputBytes = ir.Int64Ptr(tb.outputBytes)
-				detail.OutputEstimatedTokens = ir.Int64Ptr(sourceutil.EstimatedTokens(tb.outputBytes))
-				detail.OutputHash = sourceutil.HashPrefix16(tb.outputText)
-				detail.OutputPreview = sourceutil.FormatPreview(tb.outputText, opts, redactionCounts)
-				detail.ResultSourceRef = tb.resultRef
-				ec := tb.exitCode
-				if ec == nil && tb.jobExitCode != nil {
-					ec = tb.jobExitCode
-				}
-				detail.ExitCode = ec
-				isErr := tb.isError || (ec != nil && *ec != 0)
-				detail.IsError = ir.BoolPtr(isErr)
-				if tb.cancelled {
-					outcome = ir.OutcomeCancelled
-				} else if isErr {
-					outcome = ir.OutcomeFailed
-					detail.ErrorKind = "tool_error"
-				} else {
-					outcome = ir.OutcomeSucceeded
-				}
-
-				// Duration: prefer native durationMs, else exact timestamp delta.
-				if tb.nativeDurMs != nil {
-					v := *tb.nativeDurMs
-					tDurMs = &v
-					tEndOff = offsetOf(tb.endTS)
-					if tEndOff == nil && tStartOff != nil {
-						e := *tStartOff + v
-						tEndOff = &e
-					}
-				} else if !tb.startTS.IsZero() && !tb.endTS.IsZero() {
-					tEndOff = offsetOf(tb.endTS)
-					d := tb.endTS.Sub(tb.startTS).Milliseconds()
-					if d >= 0 {
-						tDurMs = &d
-					} else {
-						integrityIssues = append(integrityIssues, ir.IntegrityIssue{
-							Code:   ir.IntegrityNegativeDuration,
-							SpanID: toolSpanID,
-							Detail: fmt.Sprintf("Format B tool %s duration %dms < 0", tb.name, d),
-						})
-					}
-				} else if tb.jobDurMs != nil {
-					v := *tb.jobDurMs
-					tDurMs = &v
-				} else {
-					addGap(ir.GapToolDurationUnmeasured, ir.GapScopeSpan, toolSpanID,
-						"missing timestamps for Format B tool duration")
-				}
-			} else {
-				integrityIssues = append(integrityIssues, ir.IntegrityIssue{
-					Code:   ir.IntegrityUnresolvedTerminalSpan,
-					SpanID: toolSpanID,
-					Detail: fmt.Sprintf("Format B tool_call %q (%s) has no matching tool_result", tb.callID, tb.name),
-				})
-			}
-
-			toolLabel := tb.name
-			if targetPath != "" {
-				toolLabel = tb.name + " " + filepath.Base(targetPath)
-			} else if cmdSig != "" {
-				toolLabel = tb.name + ": " + sourceutil.TruncatePreview(cmdSig, 48)
-			}
-
-			spans = append(spans, ir.TraceSpan{
-				SpanID:           toolSpanID,
-				ParentSpanID:     roundSpanID,
-				ClockDomainID:    "root",
-				Kind:             ir.SpanToolCall,
-				Label:            toolLabel,
-				RoundIndex:       ir.IntPtr(rIdx),
-				StartOffsetMs:    tStartOff,
-				EndOffsetMs:      tEndOff,
-				DurationMs:       tDurMs,
-				WallStartISO:     tWallISO,
-				Outcome:          outcome,
-				Tool:             detail,
-				StartObserved:    true,
-				TerminalObserved: termObserved,
-				SourceRef:        &srcRef,
-			})
-		}
-
-		rounds = append(rounds, ir.TraceRound{
-			RoundIndex:               rIdx,
-			TurnID:                   rb.turnID,
-			ClockDomainID:            "root",
-			SpanID:                   roundSpanID,
-			Model:                    model,
-			StartOffsetMs:            sOff,
-			DurationMs:               durMs,
-			WallStartISO:             wallISO,
-			Usage:                    lanes,
-			ContextOccupancyTokens:   occ,
-			ContextOccupancyBasis:    occBasis,
-			ContextWindowLimitTokens: winPtr,
-			PrecedingToolOutputBytes: rb.precedingToolByte,
-			ToolCallSpanIDs:          toolSpanIDs,
-		})
-	}
-
-	// Emit SpanWait approval spans from pending_interaction <-> interaction_resolved!
-	for i, wb := range waits {
-		waitSpanID := fmt.Sprintf("span-wait-%d", i+1)
+	emitWaitSpan := func(wb *waitB, roundIdxPtr *int) {
+		waitCounter++
+		waitSpanID := fmt.Sprintf("span-wait-%d", waitCounter)
 		sOff := offsetOf(wb.startTS)
 		var eOff, durMs *int64
 		if wb.resolved && !wb.endTS.IsZero() {
@@ -2739,6 +2616,11 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 		if !wb.startTS.IsZero() {
 			wallISO = wb.startTS.UTC().Format(time.RFC3339Nano)
 		}
+		var rPtr *int
+		if roundIdxPtr != nil {
+			v := *roundIdxPtr
+			rPtr = &v
+		}
 		refCopy := wb.sourceRef
 		spans = append(spans, ir.TraceSpan{
 			SpanID:            waitSpanID,
@@ -2747,6 +2629,7 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 			ClockDomainID:     "root",
 			Kind:              ir.SpanWait,
 			Label:             label,
+			RoundIndex:        rPtr,
 			StartOffsetMs:     sOff,
 			EndOffsetMs:       eOff,
 			DurationMs:        durMs,
@@ -2759,9 +2642,9 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 		})
 	}
 
-	// Emit displayError spans.
-	for i, ee := range errEvents {
-		errSpanID := fmt.Sprintf("span-error-%d", i+1)
+	emitErrSpan := func(ee *errEventB, roundIdxPtr *int) {
+		errCounter++
+		errSpanID := fmt.Sprintf("span-error-%d", errCounter)
 		off := offsetOf(ee.ts)
 		var wallISO string
 		if !ee.ts.IsZero() {
@@ -2771,6 +2654,11 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 		if ee.errorType != "" {
 			label = "Error: " + ee.errorType
 		}
+		var rPtr *int
+		if roundIdxPtr != nil {
+			v := *roundIdxPtr
+			rPtr = &v
+		}
 		refCopy := ee.sourceRef
 		spans = append(spans, ir.TraceSpan{
 			SpanID:           errSpanID,
@@ -2778,6 +2666,7 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 			ClockDomainID:    "root",
 			Kind:             ir.SpanErrorEvent,
 			Label:            label,
+			RoundIndex:       rPtr,
 			StartOffsetMs:    off,
 			EndOffsetMs:      off,
 			DurationMs:       ir.Int64Ptr(0),
@@ -2788,6 +2677,301 @@ func parseFormatB(summary ir.TraceSessionSummary, opts adapters.ParseOptions) (*
 			TerminalObserved: true,
 			SourceRef:        &refCopy,
 		})
+	}
+
+	for _, ent := range sessionEntries {
+		if ent.wait != nil {
+			emitWaitSpan(ent.wait, nil)
+			continue
+		}
+		if ent.errEv != nil {
+			emitErrSpan(ent.errEv, nil)
+			continue
+		}
+		t := ent.turn
+		sOff := offsetOf(t.startTS)
+		eOff := offsetOf(t.endTS)
+		var dur *int64
+		if !t.startTS.IsZero() && !t.endTS.IsZero() {
+			d := t.endTS.Sub(t.startTS).Milliseconds()
+			if d >= 0 {
+				dur = &d
+			} else {
+				integrityIssues = append(integrityIssues, ir.IntegrityIssue{
+					Code:   ir.IntegrityNegativeDuration,
+					SpanID: t.spanID,
+					Detail: fmt.Sprintf("turn duration %dms < 0", d),
+				})
+			}
+		}
+		var wallISO string
+		if !t.startTS.IsZero() {
+			wallISO = t.startTS.UTC().Format(time.RFC3339Nano)
+		}
+		turnPreview := ""
+		if t.promptText != "" {
+			turnPreview = sourceutil.FormatPreview(t.promptText, opts, redactionCounts)
+		}
+		spans = append(spans, ir.TraceSpan{
+			SpanID:           t.spanID,
+			ParentSpanID:     "span-session",
+			ClockDomainID:    "root",
+			Kind:             ir.SpanTurn,
+			Label:            fmt.Sprintf("Turn %d", ent.turnIdx+1),
+			StartOffsetMs:    sOff,
+			EndOffsetMs:      eOff,
+			DurationMs:       dur,
+			WallStartISO:     wallISO,
+			Outcome:          t.outcome,
+			TextPreview:      turnPreview,
+			StartObserved:    true,
+			TerminalObserved: t.closed,
+			SourceRef:        t.startRef,
+		})
+
+		var lastTurnRoundIdx *int
+		for _, ch := range childrenByTurn[t.spanID] {
+			if ch.wait != nil {
+				emitWaitSpan(ch.wait, lastTurnRoundIdx)
+				continue
+			}
+			if ch.errEv != nil {
+				emitErrSpan(ch.errEv, lastTurnRoundIdx)
+				continue
+			}
+			rb := ch.round
+			rIdx := len(rounds)
+			roundIdxCopy := rIdx
+			lastTurnRoundIdx = &roundIdxCopy
+			roundSpanID := fmt.Sprintf("span-round-%d", rIdx+1)
+			model := rb.model
+			if model == "" {
+				model = defaultModel
+			}
+
+			startTS := rb.anchorTS
+			if startTS.IsZero() || (!rb.startTS.IsZero() && startTS.After(rb.startTS)) {
+				startTS = rb.startTS
+			}
+			endTS := rb.endTS
+			if endTS.IsZero() {
+				endTS = startTS
+			}
+			rStartOff := offsetOf(startTS)
+			rEndOff := offsetOf(endTS)
+			var rDurMs *int64
+			if !startTS.IsZero() && !endTS.IsZero() {
+				d := endTS.Sub(startTS).Milliseconds()
+				if d >= 0 {
+					rDurMs = &d
+				}
+			}
+			var rWallISO string
+			if !startTS.IsZero() {
+				rWallISO = startTS.UTC().Format(time.RFC3339Nano)
+			}
+
+			// Billed tokens are always unavailable in Kiro Format B.
+			lanes := ir.TokenLanes{Basis: ir.UsageUnavailable}
+			// ONLY compute estimated ContextOccupancyTokens when skillCatalogueContextWindow.tokens > 0!
+			var occ *int64
+			occBasis := ir.OccupancyUnavailable
+			var winPtr *int64
+			if rb.hasCtxPct {
+				occ, occBasis, winPtr = computeEstimatedOccupancy(rb.ctxPct, windowTokens)
+			} else if windowTokens > 0 {
+				w := windowTokens
+				winPtr = &w
+			}
+
+			var textPreview string
+			if len(rb.textParts) > 0 {
+				textPreview = sourceutil.FormatPreview(strings.Join(rb.textParts, "\n"), opts, redactionCounts)
+			}
+
+			lanesCopy := lanes
+			refCopy := rb.sourceRef
+			spans = append(spans, ir.TraceSpan{
+				SpanID:           roundSpanID,
+				ParentSpanID:     t.spanID,
+				ClockDomainID:    "root",
+				Kind:             ir.SpanModelRound,
+				Label:            roundLabel(rIdx+1, model),
+				RoundIndex:       ir.IntPtr(rIdx),
+				StartOffsetMs:    rStartOff,
+				EndOffsetMs:      rEndOff,
+				DurationMs:       rDurMs,
+				WallStartISO:     rWallISO,
+				Outcome:          ir.OutcomeSucceeded,
+				Usage:            &lanesCopy,
+				TextPreview:      textPreview,
+				StartObserved:    true,
+				TerminalObserved: true,
+				SourceRef:        &refCopy,
+			})
+
+			if len(rb.reasoningParts) > 0 {
+				spans = append(spans, ir.TraceSpan{
+					SpanID:           fmt.Sprintf("span-thinking-%d", rIdx+1),
+					ParentSpanID:     roundSpanID,
+					ClockDomainID:    "root",
+					Kind:             ir.SpanThinking,
+					Label:            "Reasoning",
+					RoundIndex:       ir.IntPtr(rIdx),
+					StartOffsetMs:    rStartOff,
+					EndOffsetMs:      rEndOff,
+					DurationMs:       rDurMs,
+					WallStartISO:     rWallISO,
+					Outcome:          ir.OutcomeSucceeded,
+					TextPreview:      sourceutil.FormatPreview(strings.Join(rb.reasoningParts, "\n"), opts, redactionCounts),
+					StartObserved:    true,
+					TerminalObserved: true,
+					SourceRef:        &refCopy,
+				})
+			}
+
+			toolSpanIDs := make([]string, 0, len(rb.tools))
+			for _, tb := range rb.tools {
+				toolCounter++
+				toolSpanID := tb.spanID
+				if toolSpanID == "" {
+					toolSpanID = fmt.Sprintf("span-tool-%d", toolCounter)
+					tb.spanID = toolSpanID
+				}
+				toolSpanIDs = append(toolSpanIDs, toolSpanID)
+
+				cat := sourceutil.ClassifyToolCategory(tb.name)
+				targetPath, lineRange, cmdSig, isVerify := extractKiroBToolInput(tb.name, cat, tb.argsRaw)
+				argsStr := strings.TrimSpace(string(tb.argsRaw))
+				argsBytes := int64(len(argsStr))
+
+				tStartOff := offsetOf(tb.startTS)
+				var tEndOff, tDurMs *int64
+				var tWallISO string
+				if !tb.startTS.IsZero() {
+					tWallISO = tb.startTS.UTC().Format(time.RFC3339Nano)
+				}
+
+				srcRef := tb.sourceRef
+				detail := &ir.ToolSpanDetail{
+					ToolName:          tb.name,
+					ToolCategory:      cat,
+					CallID:            tb.callID,
+					TargetPath:        targetPath,
+					TargetLineRange:   lineRange,
+					CommandSignature:  cmdSig,
+					IsVerificationCmd: isVerify,
+					ArgsBytes:         ir.Int64Ptr(argsBytes),
+					ArgsHash:          sourceutil.HashPrefix16(argsStr),
+					ArgsPreview:       sourceutil.FormatPreview(argsStr, opts, redactionCounts),
+					SourceRef:         &srcRef,
+				}
+
+				outcome := ir.OutcomeUnknown
+				termObserved := false
+				if tb.gotResult {
+					termObserved = true
+					totalToolOutputBytes += tb.outputBytes
+					detail.OutputBytes = ir.Int64Ptr(tb.outputBytes)
+					detail.OutputEstimatedTokens = ir.Int64Ptr(sourceutil.EstimatedTokens(tb.outputBytes))
+					detail.OutputHash = sourceutil.HashPrefix16(tb.outputText)
+					detail.OutputPreview = sourceutil.FormatPreview(tb.outputText, opts, redactionCounts)
+					detail.ResultSourceRef = tb.resultRef
+					ec := tb.exitCode
+					if ec == nil && tb.jobExitCode != nil {
+						ec = tb.jobExitCode
+					}
+					detail.ExitCode = ec
+					isErr := tb.isError || (ec != nil && *ec != 0)
+					detail.IsError = ir.BoolPtr(isErr)
+					if tb.cancelled {
+						outcome = ir.OutcomeCancelled
+					} else if isErr {
+						outcome = ir.OutcomeFailed
+						detail.ErrorKind = "tool_error"
+					} else {
+						outcome = ir.OutcomeSucceeded
+					}
+
+					// Duration: prefer native durationMs, else exact timestamp delta.
+					if tb.nativeDurMs != nil {
+						v := *tb.nativeDurMs
+						tDurMs = &v
+						tEndOff = offsetOf(tb.endTS)
+						if tEndOff == nil && tStartOff != nil {
+							e := *tStartOff + v
+							tEndOff = &e
+						}
+					} else if !tb.startTS.IsZero() && !tb.endTS.IsZero() {
+						tEndOff = offsetOf(tb.endTS)
+						d := tb.endTS.Sub(tb.startTS).Milliseconds()
+						if d >= 0 {
+							tDurMs = &d
+						} else {
+							integrityIssues = append(integrityIssues, ir.IntegrityIssue{
+								Code:   ir.IntegrityNegativeDuration,
+								SpanID: toolSpanID,
+								Detail: fmt.Sprintf("Format B tool %s duration %dms < 0", tb.name, d),
+							})
+						}
+					} else if tb.jobDurMs != nil {
+						v := *tb.jobDurMs
+						tDurMs = &v
+					} else {
+						addGap(ir.GapToolDurationUnmeasured, ir.GapScopeSpan, toolSpanID,
+							"missing timestamps for Format B tool duration")
+					}
+				} else {
+					integrityIssues = append(integrityIssues, ir.IntegrityIssue{
+						Code:   ir.IntegrityUnresolvedTerminalSpan,
+						SpanID: toolSpanID,
+						Detail: fmt.Sprintf("Format B tool_call %q (%s) has no matching tool_result", tb.callID, tb.name),
+					})
+				}
+
+				toolLabel := tb.name
+				if targetPath != "" {
+					toolLabel = tb.name + " " + filepath.Base(targetPath)
+				} else if cmdSig != "" {
+					toolLabel = tb.name + ": " + sourceutil.TruncatePreview(cmdSig, 48)
+				}
+
+				spans = append(spans, ir.TraceSpan{
+					SpanID:           toolSpanID,
+					ParentSpanID:     roundSpanID,
+					ClockDomainID:    "root",
+					Kind:             ir.SpanToolCall,
+					Label:            toolLabel,
+					RoundIndex:       ir.IntPtr(rIdx),
+					StartOffsetMs:    tStartOff,
+					EndOffsetMs:      tEndOff,
+					DurationMs:       tDurMs,
+					WallStartISO:     tWallISO,
+					Outcome:          outcome,
+					Tool:             detail,
+					StartObserved:    true,
+					TerminalObserved: termObserved,
+					SourceRef:        &srcRef,
+				})
+			}
+
+			rounds = append(rounds, ir.TraceRound{
+				RoundIndex:               rIdx,
+				TurnID:                   rb.turnID,
+				ClockDomainID:            "root",
+				SpanID:                   roundSpanID,
+				Model:                    model,
+				StartOffsetMs:            rStartOff,
+				DurationMs:               rDurMs,
+				WallStartISO:             rWallISO,
+				Usage:                    lanes,
+				ContextOccupancyTokens:   occ,
+				ContextOccupancyBasis:    occBasis,
+				ContextWindowLimitTokens: winPtr,
+				PrecedingToolOutputBytes: rb.precedingToolByte,
+				ToolCallSpanIDs:          toolSpanIDs,
+			})
+		}
 	}
 
 	computeRoundContextDeltas(rounds)
@@ -3022,7 +3206,7 @@ func cleanModelName(m string) string {
 }
 
 func formatTitle(raw string, opts adapters.ParseOptions, counts map[string]int) string {
-	raw = strings.TrimSpace(raw)
+	raw = sourceutil.CleanTitleText(raw)
 	if raw == "" {
 		return ""
 	}

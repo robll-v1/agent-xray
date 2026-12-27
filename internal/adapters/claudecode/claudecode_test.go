@@ -411,3 +411,64 @@ func hasGap(gaps []ir.CoverageGap, code ir.CoverageGapCode) bool {
 	}
 	return false
 }
+
+func TestMultiTurnChronologicalSpanTreeOrder(t *testing.T) {
+	root := t.TempDir()
+	fpath := filepath.Join(root, "two_turns.jsonl")
+	content := strings.Join([]string{
+		`{"type":"user","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:00:00.000Z","message":{"role":"user","content":"<system-reminder>skip me</system-reminder>"}}`,
+		`{"type":"user","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:00:00.100Z","message":{"role":"user","content":"First real user turn"}}`,
+		`{"type":"assistant","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:00:01.000Z","message":{"id":"m1","model":"claude-sonnet-5-5","role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"/tmp/a.go"}}],"usage":{"input_tokens":1000,"cache_creation_input_tokens":0,"cache_read_input_tokens":10000,"output_tokens":50}}}`,
+		`{"type":"user","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"package a","is_error":false}]}}`,
+		`{"type":"system","subtype":"compact_boundary","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:00:03.000Z","compactMetadata":{"trigger":"auto","preTokens":11000}}`,
+		`{"type":"user","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:01:00.000Z","message":{"role":"user","content":"Second real user turn"}}`,
+		`{"type":"assistant","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:01:01.000Z","message":{"id":"m2","model":"claude-sonnet-5-5","role":"assistant","content":[{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"go test ./..."}}],"usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":4000,"output_tokens":40}}}`,
+		`{"type":"user","sessionId":"cc-two-turns","timestamp":"2026-12-20T12:01:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu2","content":"PASS","is_error":false}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(content), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	ad := New()
+	sums, err := ad.Discover([]string{root}, adapters.DefaultParseOptions())
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("Discover got %d, err=%v", len(sums), err)
+	}
+	if sums[0].Title != "First real user turn" {
+		t.Fatalf("Discover Title=%q want 'First real user turn'", sums[0].Title)
+	}
+	if sums[0].UpdatedAtISO == "" || sums[0].SourceMtimeUnix <= 0 || sums[0].SourceSizeBytes <= 0 {
+		t.Fatalf("Discover missing metadata: %+v", sums[0])
+	}
+
+	sess, err := ad.Parse(sums[0], adapters.DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+
+	pos := make(map[string]int, len(sess.Spans))
+	byID := make(map[string]ir.TraceSpan, len(sess.Spans))
+	for i, sp := range sess.Spans {
+		if sp.ParentSpanID != "" {
+			pPos, ok := pos[sp.ParentSpanID]
+			if !ok || pPos >= i {
+				t.Fatalf("span[%d] %s has parent %q not emitted before it", i, sp.SpanID, sp.ParentSpanID)
+			}
+		}
+		pos[sp.SpanID] = i
+		byID[sp.SpanID] = sp
+	}
+
+	order := []string{"span-session", "span-turn-2", "span-round-1", "span-tool-1", "span-compact-1", "span-turn-3", "span-round-2", "span-tool-2"}
+	for i := 0; i < len(order)-1; i++ {
+		if pos[order[i]] >= pos[order[i+1]] {
+			t.Fatalf("out-of-order ClaudeCode spans: %s (%d) >= %s (%d); all=%v", order[i], pos[order[i]], order[i+1], pos[order[i+1]], pos)
+		}
+	}
+	if byID["span-round-1"].ParentSpanID != "span-turn-2" {
+		t.Fatalf("span-round-1.ParentSpanID=%q want span-turn-2", byID["span-round-1"].ParentSpanID)
+	}
+	if byID["span-round-2"].ParentSpanID != "span-turn-3" {
+		t.Fatalf("span-round-2.ParentSpanID=%q want span-turn-3", byID["span-round-2"].ParentSpanID)
+	}
+}

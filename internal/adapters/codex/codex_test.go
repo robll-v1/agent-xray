@@ -472,7 +472,7 @@ func TestCodexSingleLineTitleNormalization(t *testing.T) {
 
 	rolloutPath := filepath.Join(sessDir, "rollout-2026-12-25T10-05-00-cccccccc-cccc-cccc-cccc-cccccccccccc.jsonl")
 	lines := `{"timestamp":"2026-12-25T10:05:00.000Z","ordinal":1,"type":"session_meta","payload":{"id":"cccccccc-cccc-cccc-cccc-cccccccccccc","timestamp":"2026-12-25T10:05:00.000Z","cwd":"/tmp/codex-repo","source":"cli"}}` + "\n" +
-		`{"timestamp":"2026-12-25T10:05:01.000Z","ordinal":2,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"# AGENTS.md instructions\n\n  Follow   strict\t\trules\r\nfor pkg/core  "}]}}}` + "\n"
+		`{"timestamp":"2026-12-25T10:05:01.000Z","ordinal":2,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Fix lock contention\n\n  Follow   strict\t\trules\r\nfor pkg/core  "}]}}}` + "\n"
 	if err := os.WriteFile(rolloutPath, []byte(lines), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +483,7 @@ func TestCodexSingleLineTitleNormalization(t *testing.T) {
 	if err != nil || len(sums) != 1 {
 		t.Fatalf("Discover FS failed: sums=%v err=%v", sums, err)
 	}
-	want := "# AGENTS.md instructions Follow strict rules for pkg/core"
+	want := "Fix lock contention Follow strict rules for pkg/core"
 	if sums[0].Title != want {
 		t.Errorf("FS Discover Title = %q, want %q", sums[0].Title, want)
 	}
@@ -517,7 +517,7 @@ func TestCodexSingleLineTitleNormalization(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO threads VALUES ('cccccccc-cccc-cccc-cccc-cccccccccccc', ?, 1798193100000, 1798193101000, 'cli', 'gpt-6.2-sol', '/tmp/codex-repo', ?)`,
-		rolloutPath, "# AGENTS.md\n\nLine two\r\n\tLine three"); err != nil {
+		rolloutPath, "Fix lock contention\n\nLine two\r\n\tLine three"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -528,8 +528,93 @@ func TestCodexSingleLineTitleNormalization(t *testing.T) {
 	if err != nil || len(sqlSums) != 1 {
 		t.Fatalf("Discover SQLite failed: sums=%v err=%v", sqlSums, err)
 	}
-	if sqlSums[0].Title != "# AGENTS.md Line two Line three" {
-		t.Errorf("SQLite Discover Title = %q, want '# AGENTS.md Line two Line three'", sqlSums[0].Title)
+	if sqlSums[0].Title != "Fix lock contention Line two Line three" {
+		t.Errorf("SQLite Discover Title = %q, want 'Fix lock contention Line two Line three'", sqlSums[0].Title)
+	}
+}
+
+func TestCodexTitleStripsBoilerplateWrappersAndMultiTurnOrder(t *testing.T) {
+	tmpRoot := t.TempDir()
+	sessDir := filepath.Join(tmpRoot, "sessions", "2026", "12", "25")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rolloutPath := filepath.Join(sessDir, "rollout-2026-12-25T11-00-00-dddddddd-dddd-dddd-dddd-dddddddddddd.jsonl")
+	lines := strings.Join([]string{
+		`{"timestamp":"2026-12-25T11:00:00.000Z","ordinal":1,"type":"session_meta","payload":{"id":"dddddddd-dddd-dddd-dddd-dddddddddddd","timestamp":"2026-12-25T11:00:00.000Z","cwd":"/tmp/codex-repo","source":"cli"}}`,
+		`{"timestamp":"2026-12-25T11:00:00.100Z","ordinal":2,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","model_context_window":272000}}`,
+		`{"timestamp":"2026-12-25T11:00:00.200Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nGlobal engineering rules\n</INSTRUCTIONS>"}]}}`,
+		`{"timestamp":"2026-12-25T11:00:00.300Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"<environment_context>\n  <cwd>/tmp/codex-repo</cwd>\n</environment_context>"}]}}`,
+		`{"timestamp":"2026-12-25T11:00:00.400Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"Implement issue #31707 cleanly"}]}}`,
+		`{"timestamp":"2026-12-25T11:00:01.000Z","ordinal":6,"type":"token_usage_record","payload":{"turn_id":"turn-1","response_id":"r1","model":"gpt-6.2-sol","usage":{"input_tokens":5000,"cached_input_tokens":4000,"cache_write_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":20,"total_tokens":5100}}}`,
+		`{"timestamp":"2026-12-25T11:00:01.500Z","ordinal":7,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_1","name":"exec","input":"{\"command\":\"go test ./pkg/a\"}"}}`,
+		`{"timestamp":"2026-12-25T11:00:02.000Z","ordinal":8,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_1","output":"ok"}}`,
+		`{"timestamp":"2026-12-25T11:00:02.500Z","ordinal":9,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","duration_ms":2400}}`,
+		`{"timestamp":"2026-12-25T11:05:00.000Z","ordinal":10,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2","model_context_window":272000}}`,
+		`{"timestamp":"2026-12-25T11:05:01.000Z","ordinal":11,"type":"token_usage_record","payload":{"turn_id":"turn-2","response_id":"r2","model":"gpt-6.2-sol","usage":{"input_tokens":6000,"cached_input_tokens":5000,"cache_write_input_tokens":0,"output_tokens":120,"reasoning_output_tokens":30,"total_tokens":6120}}}`,
+		`{"timestamp":"2026-12-25T11:05:02.000Z","ordinal":12,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","duration_ms":2000}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(rolloutPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New()
+	sums, err := a.Discover([]string{tmpRoot}, adapters.DefaultParseOptions())
+	if err != nil || len(sums) != 1 {
+		t.Fatalf("Discover failed: sums=%v err=%v", sums, err)
+	}
+	if sums[0].Title != "Implement issue #31707 cleanly" {
+		t.Fatalf("Discover Title=%q want 'Implement issue #31707 cleanly'", sums[0].Title)
+	}
+	if sums[0].UpdatedAtISO == "" || sums[0].SourceMtimeUnix <= 0 || sums[0].SourceSizeBytes <= 0 {
+		t.Fatalf("Discover missing Explorer metadata: %+v", sums[0])
+	}
+
+	sess, err := a.Parse(ir.TraceSessionSummary{SourcePath: rolloutPath}, adapters.DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if sess.Title != "Implement issue #31707 cleanly" {
+		t.Fatalf("Parse Title=%q want 'Implement issue #31707 cleanly'", sess.Title)
+	}
+
+	// Verify strict parent-before-child and Turn 1 -> Round 1 -> Tool 1 -> Turn 2 -> Round 2 order.
+	seen := make(map[string]int, len(sess.Spans))
+	var t1Pos, r1Pos, tool1Pos, t2Pos, r2Pos int = -1, -1, -1, -1, -1
+	var t1ID, t2ID string
+	for i, sp := range sess.Spans {
+		if sp.ParentSpanID != "" {
+			pPos, ok := seen[sp.ParentSpanID]
+			if !ok || pPos >= i {
+				t.Fatalf("span[%d] %s has parent %q not emitted before it", i, sp.SpanID, sp.ParentSpanID)
+			}
+		}
+		seen[sp.SpanID] = i
+		switch {
+		case sp.Kind == ir.SpanTurn && sp.Label == "Turn turn-1":
+			t1Pos, t1ID = i, sp.SpanID
+		case sp.Kind == ir.SpanTurn && sp.Label == "Turn turn-2":
+			t2Pos, t2ID = i, sp.SpanID
+		case sp.Kind == ir.SpanModelRound && sp.RoundIndex != nil && *sp.RoundIndex == 0:
+			r1Pos = i
+			if sp.ParentSpanID != t1ID {
+				t.Fatalf("Round 1 ParentSpanID=%q want %q", sp.ParentSpanID, t1ID)
+			}
+		case sp.Kind == ir.SpanToolCall && sp.Tool != nil && sp.Tool.CallID == "call_1":
+			tool1Pos = i
+			if sp.ParentSpanID != t1ID {
+				t.Fatalf("Tool 1 ParentSpanID=%q want %q", sp.ParentSpanID, t1ID)
+			}
+		case sp.Kind == ir.SpanModelRound && sp.RoundIndex != nil && *sp.RoundIndex == 1:
+			r2Pos = i
+			if sp.ParentSpanID != t2ID {
+				t.Fatalf("Round 2 ParentSpanID=%q want %q", sp.ParentSpanID, t2ID)
+			}
+		}
+	}
+	if !(t1Pos >= 0 && t1Pos < r1Pos && r1Pos < tool1Pos && tool1Pos < t2Pos && t2Pos < r2Pos) {
+		t.Fatalf("Codex spans out of chronological order: t1=%d r1=%d tool1=%d t2=%d r2=%d", t1Pos, r1Pos, tool1Pos, t2Pos, r2Pos)
 	}
 }
 

@@ -235,7 +235,7 @@ func (t Theme) healthDotWithBg(h ir.HeadlineHealth, bg lipgloss.Color, useBg boo
 	case ir.HealthCritical:
 		return withRowBg(t.SevCritical, bg, useBg).Render("●")
 	default:
-		return withRowBg(t.LaneUnknown, bg, useBg).Render("◌")
+		return withRowBg(lipgloss.NewStyle(), bg, useBg).Render(" ")
 	}
 }
 

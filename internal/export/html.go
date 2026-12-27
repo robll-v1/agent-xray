@@ -1,6 +1,7 @@
-// Package export renders standalone, dark-themed, zero-JavaScript HTML
+// Package export renders standalone, monochrome-Zinc, zero-JavaScript HTML
 // diagnostic reports with strict CSP, embedded pure-Go inline SVG Context ECG,
-// epistemic KPI cards, findings, rule coverage matrix, and timeline tables.
+// epistemic KPI cards, Session Story & Top Touched Files strip, pprof-style
+// Hotspot breakdown tables, findings, rule coverage matrix, and timeline tables.
 package export
 
 import (
@@ -14,11 +15,16 @@ import (
 	"strings"
 	"unicode"
 
+	"agent-xray/internal/hotspot"
 	"agent-xray/internal/ir"
 	"agent-xray/internal/redact"
 )
 
-const maxExportSpanRows = 500
+const (
+	maxExportSpanRows   = 500
+	maxExportTopFiles   = 6
+	maxExportHotspotRow = 8
+)
 
 // RenderOptions configures standalone offline HTML report rendering.
 type RenderOptions struct {
@@ -38,8 +44,29 @@ type htmlCopy struct {
 	CoverageGapNotePrefix string
 	CoverageGapNoteSuffix string
 	IntegrityIssuesTitle  string
+	StoryHeading          string
+	StoryActiveLabel      string
+	StoryWallLabel        string
+	TopFilesHeading       string
+	TopFilesEmpty         string
+	TopFilesEditedTag     string
+	TopFilesReadTag       string
 	ECGHeading            string
 	ECGSubtitle           string
+	HotspotsHeading       string
+	HotspotsSubtitle      string
+	HotspotTimeTitle      string
+	HotspotBytesTitle     string
+	HotspotTotalPrefix    string
+	HotspotTimeEmpty      string
+	HotspotBytesEmpty     string
+	ColFrame              string
+	ColTimes              string
+	ColFlat               string
+	ColFlatPct            string
+	ColCum                string
+	ColSharePct           string
+	ColSumPct             string
 	LedgerHeading         string
 	CompactionsSubheading string
 	CacheBreaksSubheading string
@@ -84,6 +111,52 @@ type htmlCopy struct {
 	FooterText            string
 }
 
+type storySegment struct {
+	Label    string
+	PctText  string
+	Tone     string
+	WidthCSS template.CSS
+}
+
+type storySummary struct {
+	Verdict         string
+	VerdictClass    string
+	ActiveTime      string
+	WallTime        string
+	Measured        bool
+	UnmeasuredNote  string
+	Segments        []storySegment
+	TopFiles        []touchedFileRow
+	TotalTouchedCnt int
+}
+
+type touchedFileRow struct {
+	ShortPath   string
+	FullPath    string
+	Reads       int
+	Edits       int
+	OutputBytes string
+}
+
+type hotspotRow struct {
+	Key        string
+	Category   string
+	CatClass   string
+	Count      int
+	Flat       string
+	FlatPct    string
+	SumPct     string
+	Cum        string
+	BarCSS     template.CSS
+	SampleSpan string
+}
+
+type hotspotPanel struct {
+	Measured bool
+	Total    string
+	Rows     []hotspotRow
+}
+
 type reportData struct {
 	Copy               htmlCopy
 	IsZH               bool
@@ -102,7 +175,10 @@ type reportData struct {
 	CoverageGaps       []gapRow
 	IntegrityIssues    []integrityRow
 	KPIs               []kpiCard
+	Story              storySummary
 	ECGSVG             template.HTML
+	TimeHotspots       hotspotPanel
+	BytesHotspots      hotspotPanel
 	Compactions        []compactionRow
 	CacheBreaks        []cacheBreakRow
 	Findings           []findingRow
@@ -210,8 +286,29 @@ func copyForLang(lang string) htmlCopy {
 			CoverageGapNotePrefix: "Missing telemetry is explicitly shown as ",
 			CoverageGapNoteSuffix: " (unmeasured), never coerced to zero.",
 			IntegrityIssuesTitle:  "Structural Integrity Issues",
+			StoryHeading:          "Session Story & Active Time",
+			StoryActiveLabel:      "Active",
+			StoryWallLabel:        "Wall",
+			TopFilesHeading:       "Top Touched Files",
+			TopFilesEmpty:         "No file reads or edits recorded.",
+			TopFilesEditedTag:     "edit",
+			TopFilesReadTag:       "read",
 			ECGHeading:            "Context ECG (Stacked Disjoint Token Lanes)",
 			ECGSubtitle:           "Disjoint billed token lanes per model round; missing telemetry is hatched rather than zero-filled.",
+			HotspotsHeading:       "pprof Hotspot Breakdown",
+			HotspotsSubtitle:      "Aggregated exclusive (flat) and inclusive (cum) time alongside tool-output context bloat frames.",
+			HotspotTimeTitle:      "Time Hotspots (Time)",
+			HotspotBytesTitle:     "Output Bloat Hotspots (Bytes)",
+			HotspotTotalPrefix:    "Total ",
+			HotspotTimeEmpty:      "No measured span durations recorded.",
+			HotspotBytesEmpty:     "No tool output bytes recorded.",
+			ColFrame:              "Frame",
+			ColTimes:              "Times",
+			ColFlat:               "Flat",
+			ColFlatPct:            "Flat%",
+			ColCum:                "Cum",
+			ColSharePct:           "Share%",
+			ColSumPct:             "Sum%",
 			LedgerHeading:         "Compaction & Cache Break Ledger",
 			CompactionsSubheading: "Context Compactions",
 			CacheBreaksSubheading: "Prompt Cache Breaks",
@@ -268,8 +365,29 @@ func copyForLang(lang string) htmlCopy {
 		CoverageGapNotePrefix: "缺失的遥测指标均显式标记为 ",
 		CoverageGapNoteSuffix: "（未采集），绝不伪造为 0。",
 		IntegrityIssuesTitle:  "结构完整性问题",
+		StoryHeading:          "会话故事与活跃耗时",
+		StoryActiveLabel:      "活跃",
+		StoryWallLabel:        "跨度",
+		TopFilesHeading:       "高频触达文件",
+		TopFilesEmpty:         "无文件读写记录。",
+		TopFilesEditedTag:     "改",
+		TopFilesReadTag:       "读",
 		ECGHeading:            "上下文心电图 (Context ECG)",
 		ECGSubtitle:           "按严格互斥计费 Token 车道堆叠展示每轮上下文占用；未采集轮次以斜线缺口标识。",
+		HotspotsHeading:       "性能与体积热点 (pprof)",
+		HotspotsSubtitle:      "聚合独占耗时 (flat) 与含子耗时 (cum)，并列定位工具输出上下文膨胀热点。",
+		HotspotTimeTitle:      "耗时热点 (Time)",
+		HotspotBytesTitle:     "输出体积热点 (Bytes)",
+		HotspotTotalPrefix:    "总计 ",
+		HotspotTimeEmpty:      "未采集执行耗时数据。",
+		HotspotBytesEmpty:     "无工具输出体积记录。",
+		ColFrame:              "调用帧",
+		ColTimes:              "次数",
+		ColFlat:               "独占",
+		ColFlatPct:            "占比",
+		ColCum:                "含子",
+		ColSharePct:           "占比",
+		ColSumPct:             "累计",
 		LedgerHeading:         "压缩与缓存断裂台账",
 		CompactionsSubheading: "上下文压缩事件",
 		CacheBreaksSubheading: "缓存断裂事件",
@@ -345,6 +463,15 @@ func RenderHTMLWithOptions(session *ir.TraceSession, opts RenderOptions) ([]byte
 		for k, v := range counts {
 			totalRedactions[k] += v
 		}
+		return out
+	}
+	// maskDerived redacts derived summary views (Story, Top Files, Hotspots)
+	// without double-counting occurrences already counted on canonical session fields.
+	maskDerived := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		out, _ := redact.Text(s, redactOpts)
 		return out
 	}
 
@@ -549,6 +676,15 @@ func RenderHTMLWithOptions(session *ir.TraceSession, opts RenderOptions) ([]byte
 	}
 	redactionBadge := formatRedactionBadge(redactOpts.RedactSecrets || redactOpts.MaskHomeDir, redactionTotal, lang)
 
+	timeProf := hotspot.Build(session, hotspot.MetricTime)
+	bytesProf := hotspot.Build(session, hotspot.MetricBytes)
+	spanByID := make(map[string]ir.TraceSpan, len(session.Spans))
+	for _, sp := range session.Spans {
+		if sp.SpanID != "" {
+			spanByID[sp.SpanID] = sp
+		}
+	}
+
 	data := reportData{
 		Copy:               copyForLang(lang),
 		IsZH:               isZH,
@@ -567,7 +703,10 @@ func RenderHTMLWithOptions(session *ir.TraceSession, opts RenderOptions) ([]byte
 		CoverageGaps:       gaps,
 		IntegrityIssues:    issues,
 		KPIs:               buildKPIs(session, lang),
+		Story:              buildStorySummary(session, timeProf, lang, maskDerived),
 		ECGSVG:             template.HTML(renderContextECGSVG(session, lang)),
+		TimeHotspots:       buildHotspotPanel(timeProf, false, spanByID, maskDerived),
+		BytesHotspots:      buildHotspotPanel(bytesProf, true, spanByID, maskDerived),
 		Compactions:        compRows,
 		CacheBreaks:        cbRows,
 		Findings:           fRows,
@@ -614,6 +753,233 @@ func WriteHTMLFileWithOptions(session *ir.TraceSession, outPath string, opts Ren
 		return fmt.Errorf("export: write %q: %w", outPath, err)
 	}
 	return nil
+}
+
+func buildStorySummary(session *ir.TraceSession, timeProf hotspot.Profile, lang string, maskDerived func(string) string) storySummary {
+	isZH := lang == "zh"
+	out := storySummary{
+		VerdictClass:    healthClass(session.HeadlineHealth),
+		ActiveTime:      fmtDurationPtr(hotspot.ActiveDurationMs(session)),
+		WallTime:        fmtDurationPtr(session.WallDurationMs),
+		Measured:        timeProf.Measured && timeProf.Total > 0,
+		TotalTouchedCnt: len(timeProf.TopFiles),
+	}
+
+	if len(session.Findings) > 0 {
+		top := session.Findings[0]
+		for _, cand := range session.Findings[1:] {
+			if findingSeverityRank(cand.Severity) < findingSeverityRank(top.Severity) {
+				top = cand
+			}
+		}
+		title := maskDerived(top.Title)
+		out.Verdict = fmt.Sprintf("%s: %s (%s)", formatSeverity(top.Severity, lang), title, top.RuleID)
+	} else if session.HeadlineHealth == ir.HealthHealthy {
+		if isZH {
+			out.Verdict = "健康 · 已评估规则未发现异常"
+		} else {
+			out.Verdict = "Healthy · No diagnostic issues detected"
+		}
+	} else {
+		if isZH {
+			out.Verdict = fmt.Sprintf("状态: %s · %d 轮模型调用", formatHealth(session.HeadlineHealth, lang), len(session.Rounds))
+		} else {
+			out.Verdict = fmt.Sprintf("Health: %s · %d model rounds", formatHealth(session.HeadlineHealth, lang), len(session.Rounds))
+		}
+	}
+
+	if out.Measured {
+		type bucket struct {
+			id     string
+			labelZ string
+			labelE string
+			tone   string
+			ms     int64
+		}
+		buckets := []bucket{
+			{id: "llm", labelZ: "模型", labelE: "LLM", tone: "cyan"},
+			{id: "shell", labelZ: "Shell", labelE: "Shell", tone: "amber"},
+			{id: "read_search", labelZ: "读搜", labelE: "Read/Search", tone: "emerald"},
+			{id: "write", labelZ: "写改", labelE: "Write", tone: "indigo"},
+			{id: "wait_cmp", labelZ: "等待/压缩", labelE: "Wait/Compact", tone: "magenta"},
+			{id: "other", labelZ: "其他", labelE: "Other", tone: "muted"},
+		}
+		bucketIdx := map[string]int{
+			"llm":        0,
+			"shell":      1,
+			"read":       2,
+			"search":     2,
+			"write":      3,
+			"wait":       4,
+			"compaction": 4,
+		}
+		for _, r := range timeProf.Rows {
+			idx, ok := bucketIdx[r.Category]
+			if !ok {
+				idx = 5
+			}
+			buckets[idx].ms += r.Flat
+		}
+		for _, bk := range buckets {
+			if bk.ms <= 0 {
+				continue
+			}
+			pct := clampPct(float64(bk.ms) * 100.0 / float64(timeProf.Total))
+			lbl := bk.labelE
+			if isZH {
+				lbl = bk.labelZ
+			}
+			pctText := fmt.Sprintf("%.0f%%", pct)
+			if pct > 0 && pct < 1.0 {
+				pctText = "<1%"
+			}
+			out.Segments = append(out.Segments, storySegment{
+				Label:    lbl,
+				PctText:  pctText,
+				Tone:     bk.tone,
+				WidthCSS: pctCSSWidth(pct),
+			})
+		}
+	} else {
+		tc := 0
+		if session.ToolCallCount != nil {
+			tc = *session.ToolCallCount
+		} else {
+			for _, sp := range session.Spans {
+				if sp.Kind == ir.SpanToolCall {
+					tc++
+				}
+			}
+		}
+		if isZH {
+			out.UnmeasuredNote = fmt.Sprintf("未采集执行耗时 · 共 %d 轮 / %d 次工具调用", len(session.Rounds), tc)
+		} else {
+			out.UnmeasuredNote = fmt.Sprintf("Execution durations unmeasured · %d rounds / %d tool calls", len(session.Rounds), tc)
+		}
+	}
+
+	limit := min(len(timeProf.TopFiles), maxExportTopFiles)
+	for i := 0; i < limit; i++ {
+		f := timeProf.TopFiles[i]
+		safeFull := maskDerived(f.Path)
+		safeShort := hotspot.ShortPath(safeFull)
+		if safeShort == "" {
+			safeShort = maskDerived(f.ShortPath)
+		}
+		outStr := ""
+		if f.OutputBytes > 0 {
+			outStr = fmtBytes(f.OutputBytes)
+		}
+		out.TopFiles = append(out.TopFiles, touchedFileRow{
+			ShortPath:   safeShort,
+			FullPath:    safeFull,
+			Reads:       f.Reads,
+			Edits:       f.Edits,
+			OutputBytes: outStr,
+		})
+	}
+	return out
+}
+
+func buildHotspotPanel(p hotspot.Profile, isBytes bool, spanByID map[string]ir.TraceSpan, maskDerived func(string) string) hotspotPanel {
+	panel := hotspotPanel{Measured: p.Measured}
+	if !p.Measured {
+		return panel
+	}
+	if isBytes {
+		panel.Total = fmtBytes(p.Total)
+	} else {
+		panel.Total = fmtDuration(p.Total)
+	}
+
+	maxFlat := int64(0)
+	for _, r := range p.Rows {
+		if r.Flat > maxFlat {
+			maxFlat = r.Flat
+		}
+	}
+
+	for _, r := range p.Rows {
+		if len(panel.Rows) >= maxExportHotspotRow {
+			break
+		}
+		if isBytes && r.Flat <= 0 {
+			continue
+		}
+		flatStr := fmtDuration(r.Flat)
+		cumStr := fmtDuration(r.Cum)
+		if isBytes {
+			flatStr = fmtBytes(r.Flat)
+			cumStr = fmtBytes(r.Cum)
+		}
+		barPct := 0.0
+		if maxFlat > 0 && r.Flat > 0 {
+			barPct = clampPct(float64(r.Flat) * 100.0 / float64(maxFlat))
+		}
+		key := redactHotspotKey(r, spanByID, maskDerived)
+		panel.Rows = append(panel.Rows, hotspotRow{
+			Key:        key,
+			Category:   r.Category,
+			CatClass:   hotspotCatClass(r.Category),
+			Count:      r.Count,
+			Flat:       flatStr,
+			FlatPct:    fmt.Sprintf("%.1f%%", clampPct(r.FlatPct)),
+			SumPct:     fmt.Sprintf("%.1f%%", clampPct(r.SumPct)),
+			Cum:        cumStr,
+			BarCSS:     pctCSSWidth(barPct),
+			SampleSpan: r.SampleSpanID,
+		})
+	}
+	return panel
+}
+
+func redactHotspotKey(r hotspot.FrameRow, spanByID map[string]ir.TraceSpan, mask func(string) string) string {
+	if r.SampleSpanID != "" && (r.Category == "read" || r.Category == "write") {
+		if sp, ok := spanByID[r.SampleSpanID]; ok && sp.Tool != nil && strings.TrimSpace(sp.Tool.TargetPath) != "" {
+			safeShort := hotspot.ShortPath(mask(sp.Tool.TargetPath))
+			if safeShort != "" {
+				prefix := "rd:"
+				if r.Category == "write" {
+					prefix = "wr:"
+				}
+				return prefix + safeShort
+			}
+		}
+	}
+	return mask(r.Key)
+}
+
+func hotspotCatClass(cat string) string {
+	switch cat {
+	case "llm":
+		return "cat-cyan"
+	case "shell":
+		return "cat-amber"
+	case "read", "search":
+		return "cat-emerald"
+	case "write":
+		return "cat-indigo"
+	case "compaction", "subagent":
+		return "cat-magenta"
+	case "wait":
+		return "cat-amber"
+	default:
+		return "cat-muted"
+	}
+}
+
+func clampPct(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func pctCSSWidth(pct float64) template.CSS {
+	return template.CSS(fmt.Sprintf("%.1f%%", clampPct(pct)))
 }
 
 func buildKPIs(s *ir.TraceSession, lang string) []kpiCard {
@@ -719,17 +1085,17 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="100%%" role="img" aria-label="%s">`, width, height, html.EscapeString(ariaLabel)))
 	b.WriteString(`<defs><pattern id="unmeasured-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">`)
-	b.WriteString(`<rect width="8" height="8" fill="#161d29"/>`)
-	b.WriteString(`<line x1="0" y1="0" x2="0" y2="8" stroke="#475569" stroke-width="2" stroke-opacity="0.55"/>`)
+	b.WriteString(`<rect width="8" height="8" fill="#14171f"/>`)
+	b.WriteString(`<line x1="0" y1="0" x2="0" y2="8" stroke="#52525b" stroke-width="2" stroke-opacity="0.55"/>`)
 	b.WriteString(`</pattern></defs>`)
-	b.WriteString(fmt.Sprintf(`<rect x="0" y="0" width="%d" height="%d" rx="10" fill="#11161f" stroke="#2b3445"/>`, width, height))
+	b.WriteString(fmt.Sprintf(`<rect x="0" y="0" width="%d" height="%d" rx="8" fill="#0d0f14" stroke="#222630"/>`, width, height))
 
 	if len(s.Rounds) == 0 {
 		emptyMsg := "该会话未记录模型轮次"
 		if !isZH {
 			emptyMsg = "No model rounds recorded in session"
 		}
-		b.WriteString(fmt.Sprintf(`<text x="%d" y="%d" fill="#94a3b8" font-family="%s" font-size="14" text-anchor="middle">%s</text>`, width/2, height/2, uiFont, html.EscapeString(emptyMsg)))
+		b.WriteString(fmt.Sprintf(`<text x="%d" y="%d" fill="#71717a" font-family="%s" font-size="14" text-anchor="middle">%s</text>`, width/2, height/2, uiFont, html.EscapeString(emptyMsg)))
 		b.WriteString(`</svg>`)
 		return b.String()
 	}
@@ -771,8 +1137,8 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 	for step := 0; step <= 4; step++ {
 		val := (yMax * int64(step)) / 4
 		y := yFor(val)
-		b.WriteString(fmt.Sprintf(`<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#232b3a" stroke-width="1"/>`, padL, y, width-padR, y))
-		b.WriteString(fmt.Sprintf(`<text x="%d" y="%.1f" fill="#8b949e" font-family="%s" font-size="11" text-anchor="end">%s</text>`, padL-10, y+4, monoFont, html.EscapeString(fmtTokens(val))))
+		b.WriteString(fmt.Sprintf(`<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#1c202a" stroke-width="1"/>`, padL, y, width-padR, y))
+		b.WriteString(fmt.Sprintf(`<text x="%d" y="%.1f" fill="#71717a" font-family="%s" font-size="11" text-anchor="end">%s</text>`, padL-10, y+4, monoFont, html.EscapeString(fmtTokens(val))))
 	}
 
 	// 75% and 100% context window reference lines when window limit is known.
@@ -788,8 +1154,8 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 		b.WriteString(fmt.Sprintf(`<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#f87171" stroke-width="1.2" stroke-dasharray="6,4"/>`, padL, y100, width-padR, y100))
 		b.WriteString(fmt.Sprintf(`<text x="%d" y="%.1f" fill="#f87171" font-family="%s" font-size="10.5" text-anchor="end">%s</text>`, width-padR-4, y100-5, uiFont, html.EscapeString(limitLabel)))
 
-		b.WriteString(fmt.Sprintf(`<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="4,4"/>`, padL, y75, width-padR, y75))
-		b.WriteString(fmt.Sprintf(`<text x="%d" y="%.1f" fill="#f59e0b" font-family="%s" font-size="10.5" text-anchor="end">%s</text>`, width-padR-4, y75-5, uiFont, html.EscapeString(warnLabel)))
+		b.WriteString(fmt.Sprintf(`<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#eab308" stroke-width="1.2" stroke-dasharray="4,4"/>`, padL, y75, width-padR, y75))
+		b.WriteString(fmt.Sprintf(`<text x="%d" y="%.1f" fill="#eab308" font-family="%s" font-size="10.5" text-anchor="end">%s</text>`, width-padR-4, y75-5, uiFont, html.EscapeString(warnLabel)))
 	}
 
 	// Map compaction & cache-break markers by round index.
@@ -804,12 +1170,12 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 
 	n := len(s.Rounds)
 	slotW := float64(plotW) / float64(n)
-	barW := math.Max(2.0, math.Min(28.0, slotW*0.70))
+	barW := math.Max(2.0, math.Min(28.0, slotW*0.68))
 
 	var estPolyPoints []string
 	flushEstPoly := func() {
 		if len(estPolyPoints) >= 2 {
-			b.WriteString(fmt.Sprintf(`<polyline fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="6,4" points="%s"/>`, strings.Join(estPolyPoints, " ")))
+			b.WriteString(fmt.Sprintf(`<polyline fill="none" stroke="#71717a" stroke-width="2" stroke-dasharray="6,4" points="%s"/>`, strings.Join(estPolyPoints, " ")))
 		}
 		estPolyPoints = estPolyPoints[:0]
 	}
@@ -828,7 +1194,7 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 				tip = fmt.Sprintf("R%d: 未采集上下文占用", r.RoundIndex)
 			}
 			// Render hatched unmeasured gap column.
-			b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%d" width="%.1f" height="%d" fill="url(#unmeasured-hatch)" stroke="#334155" stroke-width="0.6"><title>%s</title></rect>`,
+			b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%d" width="%.1f" height="%d" fill="url(#unmeasured-hatch)" stroke="#2e3340" stroke-width="0.6"><title>%s</title></rect>`,
 				bx, padT+8, barW, plotH-8, html.EscapeString(tip)))
 		} else if r.ContextOccupancyBasis == ir.OccupancyRuntimeEstimated {
 			occ := *r.ContextOccupancyTokens
@@ -838,9 +1204,9 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 			if isZH {
 				tip = fmt.Sprintf("R%d: ~%s（运行时估算 runtime_estimated）", r.RoundIndex, fmtTokens(occ))
 			}
-			b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="#94a3b8" fill-opacity="0.28" stroke="#94a3b8" stroke-width="0.8" stroke-dasharray="3,2"><title>%s</title></rect>`,
+			b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="#71717a" fill-opacity="0.26" stroke="#71717a" stroke-width="0.8" stroke-dasharray="3,2"><title>%s</title></rect>`,
 				bx, yTop, barW, h, html.EscapeString(tip)))
-			b.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="2.5" fill="#94a3b8"/>`, cx, yTop))
+			b.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="2.5" fill="#a1a1aa"/>`, cx, yTop))
 			estPolyPoints = append(estPolyPoints, fmt.Sprintf("%.1f,%.1f", cx, yTop))
 		} else {
 			flushEstPoly()
@@ -882,8 +1248,8 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 			}
 			drawSeg(cacheRead, "#34d399")
 			drawSeg(cacheWrite, "#818cf8")
-			drawSeg(fresh, "#38bdf8")
-			drawSeg(remainder, "#64748b")
+			drawSeg(fresh, "#7dd3fc")
+			drawSeg(remainder, "#52525b")
 		}
 
 		// Compaction pin.
@@ -908,15 +1274,15 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 			if isZH {
 				cbTip = fmt.Sprintf("缓存断裂 R%d (-%s, %s)", r.RoundIndex, fmtTokens(cb.DropTokens), cb.AttributedCause)
 			}
-			b.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%d" x2="%.1f" y2="%.1f" stroke="#f59e0b" stroke-width="1" stroke-dasharray="2,3"/>`, cx, pinY, cx, baseY))
-			b.WriteString(fmt.Sprintf(`<polygon points="%.1f,%d %.1f,%d %.1f,%d" fill="#f59e0b"><title>%s</title></polygon>`,
+			b.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%d" x2="%.1f" y2="%.1f" stroke="#eab308" stroke-width="1" stroke-dasharray="2,3"/>`, cx, pinY, cx, baseY))
+			b.WriteString(fmt.Sprintf(`<polygon points="%.1f,%d %.1f,%d %.1f,%d" fill="#eab308"><title>%s</title></polygon>`,
 				cx, pinY-12, cx+6, pinY, cx-6, pinY,
 				html.EscapeString(cbTip)))
 		}
 
 		// X-axis tick label.
 		if i%xTickEvery == 0 || i == n-1 {
-			b.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" fill="#8b949e" font-family="%s" font-size="10.5" text-anchor="middle">R%d</text>`, cx, baseY+18, monoFont, r.RoundIndex))
+			b.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" fill="#71717a" font-family="%s" font-size="10.5" text-anchor="middle">R%d</text>`, cx, baseY+18, monoFont, r.RoundIndex))
 		}
 	}
 	flushEstPoly()
@@ -932,21 +1298,21 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 		legend = []legItem{
 			{label: "缓存读取", fill: "#34d399", kind: "rect"},
 			{label: "缓存写入", fill: "#818cf8", kind: "rect"},
-			{label: "新输入", fill: "#38bdf8", kind: "rect"},
-			{label: "~估算占用", fill: "#94a3b8", kind: "dash"},
+			{label: "新输入", fill: "#7dd3fc", kind: "rect"},
+			{label: "~估算占用", fill: "#71717a", kind: "dash"},
 			{label: "未采集缺口", fill: "url(#unmeasured-hatch)", kind: "rect"},
 			{label: "上下文压缩", fill: "#f472b6", kind: "diamond"},
-			{label: "缓存断裂", fill: "#f59e0b", kind: "tri"},
+			{label: "缓存断裂", fill: "#eab308", kind: "tri"},
 		}
 	} else {
 		legend = []legItem{
 			{label: "Cache Read", fill: "#34d399", kind: "rect"},
 			{label: "Cache Write", fill: "#818cf8", kind: "rect"},
-			{label: "Fresh Input", fill: "#38bdf8", kind: "rect"},
-			{label: "~Estimated", fill: "#94a3b8", kind: "dash"},
+			{label: "Fresh Input", fill: "#7dd3fc", kind: "rect"},
+			{label: "~Estimated", fill: "#71717a", kind: "dash"},
 			{label: "Unmeasured Gap", fill: "url(#unmeasured-hatch)", kind: "rect"},
 			{label: "Compaction", fill: "#f472b6", kind: "diamond"},
-			{label: "Cache Break", fill: "#f59e0b", kind: "tri"},
+			{label: "Cache Break", fill: "#eab308", kind: "tri"},
 		}
 	}
 	lx := float64(padL)
@@ -954,7 +1320,7 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 	for _, it := range legend {
 		switch it.kind {
 		case "rect":
-			b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="10" height="10" rx="2" fill="%s" stroke="#334155" stroke-width="0.6"/>`, lx, ly-9, it.fill))
+			b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="10" height="10" rx="2" fill="%s" stroke="#2e3340" stroke-width="0.6"/>`, lx, ly-9, it.fill))
 		case "dash":
 			b.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="2" stroke-dasharray="4,2"/>`, lx, ly-4, lx+12, ly-4, it.fill))
 		case "diamond":
@@ -962,7 +1328,7 @@ func renderContextECGSVG(s *ir.TraceSession, lang string) string {
 		case "tri":
 			b.WriteString(fmt.Sprintf(`<polygon points="%.1f,%.1f %.1f,%.1f %.1f,%.1f" fill="%s"/>`, lx+5, ly-10, lx+10, ly, lx, ly, it.fill))
 		}
-		b.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" fill="#cbd5e1" font-family="%s" font-size="11.5">%s</text>`, lx+16, ly, uiFont, html.EscapeString(it.label)))
+		b.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" fill="#d4d4d8" font-family="%s" font-size="11.5">%s</text>`, lx+16, ly, uiFont, html.EscapeString(it.label)))
 		lx += svgApproxTextWidth(it.label, 11.5) + 40
 	}
 
@@ -1313,6 +1679,10 @@ func fmtBytes(b int64) string {
 
 func fmtDuration(ms int64) string {
 	switch {
+	case ms >= 3_600_000:
+		hrs := ms / 3_600_000
+		mins := (ms % 3_600_000) / 60_000
+		return fmt.Sprintf("%dh%02dm", hrs, mins)
 	case ms >= 60_000:
 		return fmt.Sprintf("%.1fm", float64(ms)/60_000.0)
 	case ms >= 1_000:
@@ -1353,6 +1723,19 @@ func severityClass(s ir.Severity) string {
 	}
 }
 
+func findingSeverityRank(s ir.Severity) int {
+	switch s {
+	case ir.SeverityCritical:
+		return 0
+	case ir.SeverityWarning:
+		return 1
+	case ir.SeverityInfo:
+		return 2
+	default:
+		return 3
+	}
+}
+
 func ruleStatusClass(s ir.RuleStatus) string {
 	switch s {
 	case ir.RuleStatusRan:
@@ -1386,139 +1769,276 @@ var reportTemplate = template.Must(template.New("agent-xray-report").Parse(`<!DO
 <title>Agent X-Ray — {{.Title}}</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --panel: #11161f;
-    --elevated: #171d29;
-    --border: #2b3445;
-    --text: #e6edf3;
-    --muted: #8b949e;
-    --cyan: #38bdf8;
+    --bg: #09090b;
+    --panel: #101216;
+    --elevated: #151820;
+    --hover: #181c24;
+    --border: #222630;
+    --border-subtle: #1b1f28;
+    --text: #f4f4f5;
+    --text-body: #d4d4d8;
+    --muted: #71717a;
+    --dim: #52525b;
+    --cyan: #7dd3fc;
     --emerald: #34d399;
     --indigo: #818cf8;
-    --violet: #c084fc;
+    --violet: #a78bfa;
     --magenta: #f472b6;
-    --amber: #f59e0b;
+    --amber: #eab308;
     --red: #f87171;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 36px 28px 48px;
+    padding: 36px 28px 56px;
     background: var(--bg);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    line-height: 1.65;
+    color: var(--text-body);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
   }
   .container { max-width: 1280px; margin: 0 auto; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+
   header {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 24px 28px;
-    margin-bottom: 24px;
+    border-radius: 10px;
+    padding: 22px 26px;
+    margin-bottom: 18px;
   }
-  .header-top { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; justify-content: space-between; }
-  .title-wrap { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-  h1 { margin: 0; font-size: 21px; font-weight: 600; line-height: 1.35; }
-  h2 { margin: 0 0 10px 0; font-size: 16px; font-weight: 600; color: var(--text); letter-spacing: 0.01em; }
-  h3 { margin: 20px 0 12px 0; font-size: 13px; font-weight: 600; color: var(--muted); }
-  .section-sub { margin: 0 0 16px 0; font-size: 12.5px; color: var(--muted); }
-  .section-head { margin-bottom: 16px; }
-  .section-head h2 { margin-bottom: 4px; }
-  .meta { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 10px 22px; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+  .header-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; }
+  .title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 19px; font-weight: 600; color: var(--text); letter-spacing: -0.015em; line-height: 1.35; }
+  h2 { margin: 0 0 8px 0; font-size: 14.5px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
+  h3 { margin: 18px 0 10px 0; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .section-sub { margin: 0 0 14px 0; font-size: 12px; color: var(--muted); }
+  .section-head { margin-bottom: 14px; }
+  .section-head h2 { margin-bottom: 3px; }
+  .meta { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px 20px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
   .badge {
-    display: inline-block;
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 600;
-    line-height: 1.35;
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
     border: 1px solid var(--border);
     background: var(--elevated);
-    color: var(--text);
+    color: var(--text-body);
     white-space: nowrap;
   }
-  .badge-agent { border-color: #38bdf866; color: var(--cyan); }
-  .badge-crit { background: #3f1519; border-color: #f8717188; color: var(--red); }
-  .badge-warn { background: #3a260a; border-color: #f59e0b88; color: var(--amber); }
-  .badge-ok { background: #0d2e24; border-color: #34d39988; color: var(--emerald); }
-  .badge-info { background: #13253a; border-color: #38bdf888; color: var(--cyan); }
-  .badge-muted { background: #1c222e; border-color: #47556988; color: #94a3b8; }
+  .badge-agent { border-color: #2e3442; color: var(--text); background: #181b22; font-weight: 600; letter-spacing: 0.04em; }
+  .badge-crit { background: rgba(248, 113, 113, 0.09); border-color: rgba(248, 113, 113, 0.35); color: var(--red); }
+  .badge-warn { background: rgba(234, 179, 8, 0.09); border-color: rgba(234, 179, 8, 0.35); color: var(--amber); }
+  .badge-ok { background: rgba(52, 211, 153, 0.09); border-color: rgba(52, 211, 153, 0.32); color: var(--emerald); }
+  .badge-info { background: rgba(125, 211, 252, 0.08); border-color: rgba(125, 211, 252, 0.30); color: var(--cyan); }
+  .badge-muted { background: var(--elevated); border-color: var(--border); color: var(--muted); }
+
   .banner {
-    background: #2b1f0b;
-    border: 1px solid #f59e0b66;
-    border-radius: 10px;
-    padding: 16px 20px;
-    margin-bottom: 24px;
-    font-size: 13px;
-    line-height: 1.65;
+    background: rgba(234, 179, 8, 0.05);
+    border: 1px solid rgba(234, 179, 8, 0.25);
+    border-radius: 8px;
+    padding: 14px 18px;
+    margin-bottom: 18px;
+    font-size: 12.5px;
+    line-height: 1.6;
   }
   .banner strong { color: var(--amber); }
-  .banner ul { margin: 10px 0 0 18px; padding: 0; color: #fde68a; }
-  .banner li { margin-bottom: 6px; }
+  .banner ul { margin: 8px 0 0 18px; padding: 0; color: var(--text-body); }
+  .banner li { margin-bottom: 4px; }
   .banner li:last-child { margin-bottom: 0; }
+  .banner code { background: var(--elevated); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; color: var(--text); }
+
   .kpi-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
-    gap: 16px;
-    margin-bottom: 24px;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
   }
   .kpi {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 16px 18px;
+    border-radius: 8px;
+    padding: 14px 16px;
   }
-  .kpi-label { font-size: 12px; color: var(--muted); letter-spacing: 0.02em; }
-  .kpi-val { font-size: 22px; font-weight: 700; margin-top: 6px; line-height: 1.25; }
-  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 8px; line-height: 1.5; word-break: break-word; }
+  .kpi-label { font-size: 11.5px; color: var(--muted); letter-spacing: 0.01em; }
+  .kpi-val { font-size: 21px; font-weight: 600; color: var(--text); margin-top: 6px; line-height: 1.2; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 6px; line-height: 1.45; word-break: break-word; }
   .tone-cyan .kpi-val { color: var(--cyan); }
   .tone-emerald .kpi-val { color: var(--emerald); }
   .tone-violet .kpi-val { color: var(--violet); }
   .tone-amber .kpi-val { color: var(--amber); }
   .tone-magenta .kpi-val { color: var(--magenta); }
+
+  /* Session Story & Top Touched Files Strip */
+  .story-strip {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .story-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 15px 18px;
+  }
+  .story-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .story-title { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.02em; }
+  .story-meta { font-size: 11.5px; color: var(--muted); }
+  .story-verdict {
+    font-size: 13px;
+    color: var(--text);
+    margin-bottom: 12px;
+    line-height: 1.45;
+  }
+  .story-bar {
+    display: flex;
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--elevated);
+    gap: 2px;
+    margin-bottom: 10px;
+  }
+  .story-seg { height: 100%; border-radius: 999px; min-width: 3px; }
+  .seg-cyan { background: var(--cyan); }
+  .seg-amber { background: var(--amber); }
+  .seg-emerald { background: var(--emerald); }
+  .seg-indigo { background: var(--indigo); }
+  .seg-magenta { background: var(--magenta); }
+  .seg-muted { background: var(--dim); }
+  .story-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .legend-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  .file-list { display: flex; flex-direction: column; gap: 6px; }
+  .file-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .file-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-stats { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; font-size: 11px; color: var(--muted); }
+  .stat-edit { color: var(--indigo); }
+  .stat-read { color: var(--cyan); }
+
+  /* Sections & Tables */
   section {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 22px 26px;
-    margin-bottom: 24px;
+    border-radius: 10px;
+    padding: 20px 24px;
+    margin-bottom: 18px;
   }
   .svg-wrap, .table-wrap { width: 100%; overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td {
     text-align: left;
-    padding: 11px 14px;
-    border-bottom: 1px solid #1f2735;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border-subtle);
     vertical-align: top;
-    line-height: 1.55;
+    line-height: 1.5;
   }
   th {
     color: var(--muted);
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.03em;
     background: var(--elevated);
     white-space: nowrap;
   }
-  tr:hover td { background: #151c27; }
+  tbody tr:hover td { background: var(--hover); }
   .num { text-align: right; white-space: nowrap; }
-  .rule-name { font-weight: 600; color: var(--text); margin-bottom: 4px; }
-  .finding-title { display: block; margin-bottom: 4px; font-size: 13.5px; }
-  .preview { color: var(--muted); font-size: 12px; max-width: 360px; word-break: break-word; }
-  .hint {
-    color: #93c5fd;
-    font-size: 12px;
-    margin-top: 8px;
-    padding: 6px 10px;
-    border-left: 2px solid #38bdf866;
-    background: #132033;
-    border-radius: 0 6px 6px 0;
+
+  /* pprof Hotspots Split Grid */
+  .hotspot-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
   }
-  .empty { color: var(--muted); font-size: 13.5px; padding: 10px 0; }
-  .sub-ledger { margin-top: 22px; }
-  footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 28px; padding-top: 8px; }
+  .hotspot-panel {
+    background: #0d0f14;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 14px 16px;
+  }
+  .hotspot-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .hotspot-panel-head h3 { margin: 0; color: var(--text); text-transform: none; font-size: 13px; letter-spacing: 0; }
+  .hotspot-table th, .hotspot-table td { padding: 7px 8px; font-size: 12px; }
+  .frame-cell { display: flex; flex-direction: column; gap: 4px; min-width: 150px; }
+  .frame-top { display: flex; align-items: center; gap: 6px; }
+  .frame-key { color: var(--text); word-break: break-all; }
+  .cat-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .cat-cyan { background: var(--cyan); }
+  .cat-amber { background: var(--amber); }
+  .cat-emerald { background: var(--emerald); }
+  .cat-indigo { background: var(--indigo); }
+  .cat-magenta { background: var(--magenta); }
+  .cat-muted { background: var(--dim); }
+  .bar-track {
+    width: 100%;
+    height: 3px;
+    background: var(--elevated);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 999px; }
+  .bar-time { background: var(--cyan); }
+  .bar-bytes { background: var(--amber); }
+
+  .rule-name { font-weight: 600; color: var(--text); margin-bottom: 3px; }
+  .finding-title { display: block; color: var(--text); margin-bottom: 3px; font-size: 13px; }
+  .preview { color: var(--muted); font-size: 11.5px; max-width: 360px; word-break: break-word; }
+  .hint {
+    color: var(--cyan);
+    font-size: 12px;
+    margin-top: 7px;
+    padding: 5px 10px;
+    border-left: 2px solid rgba(125, 211, 252, 0.45);
+    background: rgba(125, 211, 252, 0.05);
+    border-radius: 0 5px 5px 0;
+  }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 8px 0; }
+  .sub-ledger { margin-top: 20px; }
+  footer { color: var(--dim); font-size: 11.5px; text-align: center; margin-top: 28px; padding-top: 8px; }
+
+  @media (max-width: 960px) {
+    .story-strip, .hotspot-grid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -1572,12 +2092,127 @@ var reportTemplate = template.Must(template.New("agent-xray-report").Parse(`<!DO
     {{end}}
   </div>
 
+  <div class="story-strip">
+    <div class="story-card">
+      <div class="story-head">
+        <span class="story-title">{{.Copy.StoryHeading}}</span>
+        <span class="story-meta mono">{{.Copy.StoryActiveLabel}} {{.Story.ActiveTime}} · {{.Copy.StoryWallLabel}} {{.Story.WallTime}}</span>
+      </div>
+      <div class="story-verdict">{{.Story.Verdict}}</div>
+      {{if .Story.Measured}}
+      <div class="story-bar">
+        {{range .Story.Segments}}<div class="story-seg seg-{{.Tone}}" style="width: {{.WidthCSS}}" title="{{.Label}} {{.PctText}}"></div>{{end}}
+      </div>
+      <div class="story-legend mono">
+        {{range .Story.Segments}}<span><span class="legend-dot seg-{{.Tone}}"></span>{{.Label}} {{.PctText}}</span>{{end}}
+      </div>
+      {{else}}
+      <div class="empty mono">{{.Story.UnmeasuredNote}}</div>
+      {{end}}
+    </div>
+
+    <div class="story-card">
+      <div class="story-head">
+        <span class="story-title">{{.Copy.TopFilesHeading}}</span>
+        {{if .Story.TotalTouchedCnt}}<span class="story-meta mono">{{.Story.TotalTouchedCnt}}</span>{{end}}
+      </div>
+      {{if .Story.TopFiles}}
+      <div class="file-list">
+        {{range .Story.TopFiles}}
+        <div class="file-row mono" title="{{.FullPath}}">
+          <span class="file-name">{{.ShortPath}}</span>
+          <span class="file-stats">
+            {{if .Edits}}<span class="stat-edit">{{$.Copy.TopFilesEditedTag}} ×{{.Edits}}</span>{{end}}
+            {{if .Reads}}<span class="stat-read">{{$.Copy.TopFilesReadTag}} ×{{.Reads}}</span>{{end}}
+            {{if .OutputBytes}}<span>{{.OutputBytes}}</span>{{end}}
+          </span>
+        </div>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="empty">{{.Copy.TopFilesEmpty}}</div>
+      {{end}}
+    </div>
+  </div>
+
   <section>
     <div class="section-head">
       <h2>{{.Copy.ECGHeading}}</h2>
       <p class="section-sub">{{.Copy.ECGSubtitle}}</p>
     </div>
     <div class="svg-wrap">{{.ECGSVG}}</div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>{{.Copy.HotspotsHeading}}</h2>
+      <p class="section-sub">{{.Copy.HotspotsSubtitle}}</p>
+    </div>
+    <div class="hotspot-grid">
+      <div class="hotspot-panel">
+        <div class="hotspot-panel-head">
+          <h3>{{.Copy.HotspotTimeTitle}}</h3>
+          {{if .TimeHotspots.Measured}}<span class="badge badge-muted mono">{{.Copy.HotspotTotalPrefix}}{{.TimeHotspots.Total}}</span>{{end}}
+        </div>
+        {{if .TimeHotspots.Rows}}
+        <div class="table-wrap">
+          <table class="hotspot-table">
+            <thead><tr><th>{{.Copy.ColFrame}}</th><th class="num">{{.Copy.ColTimes}}</th><th class="num">{{.Copy.ColFlat}}</th><th class="num">{{.Copy.ColFlatPct}}</th><th class="num">{{.Copy.ColCum}}</th></tr></thead>
+            <tbody>
+            {{range .TimeHotspots.Rows}}
+              <tr>
+                <td>
+                  <div class="frame-cell">
+                    <div class="frame-top"><span class="cat-dot {{.CatClass}}"></span><span class="frame-key mono">{{.Key}}</span></div>
+                    <div class="bar-track"><div class="bar-fill bar-time" style="width: {{.BarCSS}}"></div></div>
+                  </div>
+                </td>
+                <td class="mono num">{{.Count}}</td>
+                <td class="mono num">{{.Flat}}</td>
+                <td class="mono num">{{.FlatPct}}</td>
+                <td class="mono num">{{.Cum}}</td>
+              </tr>
+            {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+        <div class="empty">{{.Copy.HotspotTimeEmpty}}</div>
+        {{end}}
+      </div>
+
+      <div class="hotspot-panel">
+        <div class="hotspot-panel-head">
+          <h3>{{.Copy.HotspotBytesTitle}}</h3>
+          {{if .BytesHotspots.Measured}}<span class="badge badge-muted mono">{{.Copy.HotspotTotalPrefix}}{{.BytesHotspots.Total}}</span>{{end}}
+        </div>
+        {{if .BytesHotspots.Rows}}
+        <div class="table-wrap">
+          <table class="hotspot-table">
+            <thead><tr><th>{{.Copy.ColFrame}}</th><th class="num">{{.Copy.ColTimes}}</th><th class="num">{{.Copy.ColOutput}}</th><th class="num">{{.Copy.ColSharePct}}</th><th class="num">{{.Copy.ColSumPct}}</th></tr></thead>
+            <tbody>
+            {{range .BytesHotspots.Rows}}
+              <tr>
+                <td>
+                  <div class="frame-cell">
+                    <div class="frame-top"><span class="cat-dot {{.CatClass}}"></span><span class="frame-key mono">{{.Key}}</span></div>
+                    <div class="bar-track"><div class="bar-fill bar-bytes" style="width: {{.BarCSS}}"></div></div>
+                  </div>
+                </td>
+                <td class="mono num">{{.Count}}</td>
+                <td class="mono num">{{.Flat}}</td>
+                <td class="mono num">{{.FlatPct}}</td>
+                <td class="mono num">{{.SumPct}}</td>
+              </tr>
+            {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+        <div class="empty">{{.Copy.HotspotBytesEmpty}}</div>
+        {{end}}
+      </div>
+    </div>
   </section>
 
   {{if or .Compactions .CacheBreaks}}
